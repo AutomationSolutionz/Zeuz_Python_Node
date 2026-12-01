@@ -2841,15 +2841,18 @@ def Extract_Table_Data(step_data):
             )
             return "zeuz_failed"
 
+        rows = Element.find_elements(By.TAG_NAME, "tr")
+        cell_texts = Element.parent.execute_script("""
+            return arguments[0].map(row =>
+                Array.from(row.getElementsByTagName('td'), cell => cell.textContent)
+            );
+        """, rows) if rows else []
         variable_value = []
-        all_tr = Element.find_elements("tag name", "tr")
-        for row in all_tr:
-            all_td = row.find_elements("tag name", "td")
-            td_data = []
-            for td in all_td:
-                text_data = td.get_property("textContent").strip()
-                td_data.append(text_data)
-            variable_value.append(td_data)
+        for row, texts in zip(rows, cell_texts):
+            if not texts:
+                # Keep WebDriver's implicit wait for cells added after their row.
+                texts = [cell.get_property("textContent") for cell in row.find_elements(By.TAG_NAME, "td")]
+            variable_value.append([text.strip() for text in texts])
         if _row and "," not in _row and "-" not in _row:
             try:
                 int(_row)
