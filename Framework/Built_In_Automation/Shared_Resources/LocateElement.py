@@ -382,26 +382,8 @@ def Get_Element(step_data_set, driver, query_debug=False, return_all_elements=Fa
         #     CommonUtil.Exception_Handler(sys.exc_info())
 
         if result not in failed_tag_list:
-            if type(result) != list:
-                try:
-                    if driver_type == "selenium":
-                        html = result.parent.execute_script("""
-                            const element = arguments[0];
-                            const template = element.ownerDocument.createElement('template');
-                            // A shallow copy in an inert document skips children and custom element constructors.
-                            return template.content
-                                ? template.content.ownerDocument.importNode(element, false).outerHTML
-                                : element.outerHTML;
-                        """, result)
-                    else:
-                        html = result.get_attribute("outerHTML")
-                    opening_tag = re.match(r'^(?:[^">]|"[^"]*")*>', html)
-                    CommonUtil.ExecLog(sModuleInfo, opening_tag.group() if opening_tag else html, 5)
-                except:
-                    pass
             if save_parameter != "":  # save element to a variable
                 sr.Set_Shared_Variables(save_parameter, result)
-            sr.Set_Shared_Variables("zeuz_element", result)
             return result  # Return on pass
         elif result == "zeuz_failed":
             try:
@@ -1407,6 +1389,10 @@ def _get_xpath_or_css_element(element_query, css_xpath,data_set, index_number=No
 
 
 def filter_elements(all_matching_elements_visible_invisible, Filter):
+    bypass = str(sr.Get_Shared_Variables("zeuz_bypass_hidden_check", log=False)).strip().lower()
+    if bypass in ("yes", "true", "ok", "enable", "1", "enabled"):
+        return all_matching_elements_visible_invisible
+
     # visible, enable
     all_matching_elements = []
     try:
@@ -1600,7 +1586,6 @@ def _playwright_get_element(step_data_set, root, return_all_elements=False, elem
                     if result != "zeuz_failed":
                         if save_parameter:
                             sr.Set_Shared_Variables(save_parameter, result)
-                        sr.Set_Shared_Variables("zeuz_element", result)
                         return result
                 CommonUtil.ExecLog(
                     MODULE_NAME,
@@ -1613,7 +1598,6 @@ def _playwright_get_element(step_data_set, root, return_all_elements=False, elem
 
         if save_parameter:
             sr.Set_Shared_Variables(save_parameter, result)
-        sr.Set_Shared_Variables("zeuz_element", result)
         return result
     except Exception:
         return CommonUtil.Exception_Handler(sys.exc_info())

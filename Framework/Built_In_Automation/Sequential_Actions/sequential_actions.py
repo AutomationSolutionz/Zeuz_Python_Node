@@ -1328,7 +1328,7 @@ def Sequential_Actions(
 
     result, skip_for_loop = Run_Sequential_Actions([], debug_actions)
     # empty list means run all, instead of step data we want to send the dataset no's of the step data to run
-    write_browser_logs()
+    # write_browser_logs()
     return result
 
 
