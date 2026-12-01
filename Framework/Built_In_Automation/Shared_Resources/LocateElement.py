@@ -384,15 +384,19 @@ def Get_Element(step_data_set, driver, query_debug=False, return_all_elements=Fa
         if result not in failed_tag_list:
             if type(result) != list:
                 try:
-                    attribute_parameter = result.get_attribute('outerHTML')
-                    i, c = 0, 0
-                    for i in range(len(attribute_parameter)):
-                        if attribute_parameter[i] == '"':
-                            c += 1 
-                        if (attribute_parameter[i] == ">" and c % 2 == 0):
-                            break
-                    attribute_parameter =  attribute_parameter[:i+1]
-                    CommonUtil.ExecLog(sModuleInfo, "%s" % (attribute_parameter), 5)
+                    if driver_type == "selenium":
+                        html = result.parent.execute_script("""
+                            const element = arguments[0];
+                            const template = element.ownerDocument.createElement('template');
+                            // A shallow copy in an inert document skips children and custom element constructors.
+                            return template.content
+                                ? template.content.ownerDocument.importNode(element, false).outerHTML
+                                : element.outerHTML;
+                        """, result)
+                    else:
+                        html = result.get_attribute("outerHTML")
+                    opening_tag = re.match(r'^(?:[^">]|"[^"]*")*>', html)
+                    CommonUtil.ExecLog(sModuleInfo, opening_tag.group() if opening_tag else html, 5)
                 except:
                     pass
             if save_parameter != "":  # save element to a variable
@@ -1227,7 +1231,8 @@ def _get_xpath_or_css_element(element_query, css_xpath,data_set, index_number=No
             elif css_xpath == "css":
                 all_matching_elements_visible_invisible = generic_driver.find_elements(By.CSS_SELECTOR, element_query)
 
-            if all_matching_elements_visible_invisible and len(filter_elements(all_matching_elements_visible_invisible, Filter)) > 0:
+            all_matching_elements = filter_elements(all_matching_elements_visible_invisible, Filter)
+            if all_matching_elements:
                 break
             if time.time() > end:
                 break
@@ -1240,8 +1245,8 @@ def _get_xpath_or_css_element(element_query, css_xpath,data_set, index_number=No
             CommonUtil.ExecLog(sModuleInfo, "Element not found and we do not support Auto Scroll when index is provided", 2)
         elif driver_type == "appium" and len(all_matching_elements_visible_invisible) == 0:
             all_matching_elements_visible_invisible = auto_scroll_appium(data_set, element_query)
-             
-        all_matching_elements = filter_elements(all_matching_elements_visible_invisible, Filter)
+            all_matching_elements = filter_elements(all_matching_elements_visible_invisible, Filter)
+
         if Filter == "allow hidden":
             displayed_len = len(filter_elements(all_matching_elements_visible_invisible, ""))
             hidden_len = len(all_matching_elements_visible_invisible) - displayed_len
