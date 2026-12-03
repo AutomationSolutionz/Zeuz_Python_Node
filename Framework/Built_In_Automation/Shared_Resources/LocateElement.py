@@ -216,9 +216,10 @@ def shadow_root_elements(shadow_root_ds: list[list[str]], element_ds: list[list[
 
 
 @vtimed_func("LocateElement.Get_Element")
-def Get_Element(step_data_set, driver, query_debug=False, return_all_elements=False, element_wait=None) -> get_element_return_type:
+def Get_Element(step_data_set, driver, query_debug=False, return_all_elements=False, element_wait=None, *, single_attempt=False) -> get_element_return_type:
     """
     This function will return "zeuz_failed" if something went wrong, else it will always return a single element
+    For Selenium disappearance polls, single_attempt skips the appearance wait and missing-frame diagnostics.
     if you are trying to produce a query from a step dataset, make sure you provide query_debug =True.  This is
     good when you are just trying to see how your step data would be converted to a query for testing local runs
     """
@@ -333,6 +334,9 @@ def Get_Element(step_data_set, driver, query_debug=False, return_all_elements=Fa
             else:
                 element_ds.append([row[0], row[1], row[2]])
 
+        if single_attempt:
+            element_wait = 0
+
         if len(shadow_root_ds) > 0:
             return shadow_root_elements(shadow_root_ds, element_ds, Filter, element_wait, return_all_elements)
 
@@ -388,7 +392,7 @@ def Get_Element(step_data_set, driver, query_debug=False, return_all_elements=Fa
             if save_parameter != "":  # save element to a variable
                 sr.Set_Shared_Variables(save_parameter, result)
             return result  # Return on pass
-        elif result == "zeuz_failed":
+        elif result == "zeuz_failed" and not single_attempt:
             try:
                 if len(generic_driver.find_elements(By.TAG_NAME, "iframe")) > 0:
                     CommonUtil.ExecLog(sModuleInfo, "You have Iframes in your Webpage. Try switching Iframe with \"Switch Iframe\" action", 3)
@@ -1224,6 +1228,8 @@ def _get_xpath_or_css_element(element_query, css_xpath,data_set, index_number=No
                 except Exception as e:
                     find_secs += time.perf_counter() - t_find
                     exception_cnd = True
+                    if element_wait == 0:
+                        return "zeuz_failed"
                     continue
             elif css_xpath == "xpath" and driver_type != "xml":
                 t_find = time.perf_counter()
