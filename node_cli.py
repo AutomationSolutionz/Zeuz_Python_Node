@@ -149,6 +149,8 @@ from Framework.Utilities import (  # noqa: E402
     node_watchdog,
     x11_utils,
 )
+from Framework.Utilities.verbose_log import vlog  # noqa: E402
+import Framework.Utilities.verbose_log as verbose_log_mod  # noqa: E402
 from Framework import MainDriverApi  # noqa: E402
 
 
@@ -1312,17 +1314,26 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip Node.js/Appium setup at startup",
     )
+    parser_object.add_argument(
+        "-v",
+        "--verbose",
+        "--verbose-log",
+        dest="verbose",
+        action="store_true",
+        help="Log timing for shared locate/dispatch paths (LocateElement, Sequential Actions)",
+    )
 
     return parser_object
 
 
-async def command_line_args() -> tuple[Path | None, bool]:
+async def command_line_args() -> tuple[Path | None, bool, bool]:
     """
     This function handles command line arguments for configuring and running Zeuz Node.
 
     Returns:
       `log_dir` - Path object for custom log directory if specified, otherwise None
       `disable_mobile_install` - True if startup mobile install should be skipped
+      `verbose` - True if verbose timing/diagnostics logging should be enabled
 
     Example 1 - Basic usage:
     python node_cli.py
@@ -1399,6 +1410,7 @@ async def command_line_args() -> tuple[Path | None, bool]:
     # Desktop automation and UI inspection options
     install_linux_deps = all_arguments.install_linux_deps
     disable_mobile_install = all_arguments.disable_mobile_install
+    verbose = all_arguments.verbose
 
     # Handle RSA key management commands
     if generate_key:
@@ -1505,7 +1517,7 @@ async def command_line_args() -> tuple[Path | None, bool]:
     #     CommonUtil.ExecLog("\ncommand_line_args : node_cli.py","Did not parse anything from given arguments",4)
     #     sys.exit()
 
-    return log_dir, disable_mobile_install
+    return log_dir, disable_mobile_install, verbose
 
 
 async def set_new_credentials(server, api_key):
@@ -1568,11 +1580,15 @@ async def main():
     print("Press Ctrl-C or Ctrl-Break to disconnect and quit.")
 
     try:
-        log_dir, disable_mobile_install = await command_line_args()
+        log_dir, disable_mobile_install, verbose_flag = await command_line_args()
     except Exception as e:
         print(Fore.RED + str(e))
         print("Exiting...")
         os._exit(1)
+
+    if verbose_flag:
+        verbose_log_mod.VERBOSE = True
+        vlog("Verbose timing enabled for shared locate/dispatch paths")
 
     if not disable_mobile_install:
         if not setup_nodejs_appium():

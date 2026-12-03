@@ -2134,15 +2134,8 @@ def Click_Element(data_set, retry=0):
                 )
                 return "passed"
             except Exception:
-                try:
-                    element_attributes = Element.get_attribute("outerHTML")
-                    CommonUtil.ExecLog(
-                        sModuleInfo, "Element Attributes: %s" % (element_attributes), 3
-                    )
-                    errMsg = "Could not click and hold your element."
-                    return CommonUtil.Exception_Handler(sys.exc_info(), None, errMsg)
-                except:
-                    return CommonUtil.Exception_Handler(sys.exc_info())
+                errMsg = "Could not click and hold your element."
+                return CommonUtil.Exception_Handler(sys.exc_info(), None, errMsg)
         except StaleElementReferenceException:
             if retry == 5:
                 CommonUtil.ExecLog(
@@ -2160,15 +2153,8 @@ def Click_Element(data_set, retry=0):
             return Click_Element(data_set, retry + 1)
 
         except Exception:
-            try:
-                element_attributes = Element.get_attribute("outerHTML")
-                CommonUtil.ExecLog(
-                    sModuleInfo, "Element Attributes: %s" % (element_attributes), 3
-                )
-                errMsg = "Could not click and hold your element."
-                return CommonUtil.Exception_Handler(sys.exc_info(), None, errMsg)
-            except:
-                return CommonUtil.Exception_Handler(sys.exc_info())
+            errMsg = "Could not click and hold your element."
+            return CommonUtil.Exception_Handler(sys.exc_info(), None, errMsg)
 
     # Click using location
     else:
@@ -2461,15 +2447,8 @@ def Right_Click_Element(step_data):
                 )
                 return "passed"
             except Exception:
-                try:
-                    element_attributes = Element.get_attribute("outerHTML")
-                    CommonUtil.ExecLog(
-                        sModuleInfo, "Element Attributes: %s" % (element_attributes), 3
-                    )
-                    errMsg = "Could not click and hold your element."
-                    return CommonUtil.Exception_Handler(sys.exc_info(), None, errMsg)
-                except:
-                    return CommonUtil.Exception_Handler(sys.exc_info())
+                errMsg = "Could not click and hold your element."
+                return CommonUtil.Exception_Handler(sys.exc_info(), None, errMsg)
         else:
             CommonUtil.ExecLog(
                 sModuleInfo, "Unable to locate your element with given data.", 3
@@ -2497,15 +2476,8 @@ def Double_Click_Element(step_data):
                 )
                 return "passed"
             except Exception:
-                try:
-                    element_attributes = Element.get_attribute("outerHTML")
-                    CommonUtil.ExecLog(
-                        sModuleInfo, "Element Attributes: %s" % (element_attributes), 3
-                    )
-                    errMsg = "Could not click and hold your element."
-                    return CommonUtil.Exception_Handler(sys.exc_info(), None, errMsg)
-                except:
-                    return CommonUtil.Exception_Handler(sys.exc_info())
+                errMsg = "Could not click and hold your element."
+                return CommonUtil.Exception_Handler(sys.exc_info(), None, errMsg)
         else:
             CommonUtil.ExecLog(
                 sModuleInfo, "Unable to locate your element with given data.", 3
@@ -2533,15 +2505,8 @@ def Hover_Over_Element(step_data):
                 )
                 return "passed"
             except Exception:
-                try:
-                    element_attributes = Element.get_attribute("outerHTML")
-                    CommonUtil.ExecLog(
-                        sModuleInfo, "Element Attributes: %s" % (element_attributes), 3
-                    )
-                    errMsg = "Could not select/hover your element."
-                    return CommonUtil.Exception_Handler(sys.exc_info(), None, errMsg)
-                except:
-                    return CommonUtil.Exception_Handler(sys.exc_info())
+                errMsg = "Could not select/hover your element."
+                return CommonUtil.Exception_Handler(sys.exc_info(), None, errMsg)
         else:
             CommonUtil.ExecLog(
                 sModuleInfo, "Unable to locate your element with given data.", 3

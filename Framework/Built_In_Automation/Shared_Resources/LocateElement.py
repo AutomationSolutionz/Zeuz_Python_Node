@@ -11,6 +11,7 @@ from typing import Literal
 from pathlib import Path
 from Framework.Utilities import CommonUtil
 from Framework.Utilities.CommonUtil import passed_tag_list, failed_tag_list
+from Framework.Utilities.verbose_log import vtimed_func, vlog, VERBOSE as _VERBOSE
 from Framework.Built_In_Automation.Shared_Resources import (
     BuiltInFunctionSharedResources as sr,
 )
@@ -101,6 +102,7 @@ def build_css_selector_query(dataset:list[list[str]]) -> str:
         return ""
 
 get_element_return_type = list[selenium.webdriver.remote.webelement.WebElement] | Literal["zeuz_failed"] | selenium.webdriver.remote.webelement.WebElement
+@vtimed_func("LocateElement.shadow_root_elements")
 def shadow_root_elements(shadow_root_ds: list[list[str]], element_ds: list[list[str]], Filter: str, element_wait: float, return_all_elements: bool) -> get_element_return_type:
     """Traverses nested shadow roots and returns the target element"""
 
@@ -213,6 +215,7 @@ def shadow_root_elements(shadow_root_ds: list[list[str]], element_ds: list[list[
         return CommonUtil.Exception_Handler(sys.exc_info())
 
 
+@vtimed_func("LocateElement.Get_Element")
 def Get_Element(step_data_set, driver, query_debug=False, return_all_elements=False, element_wait=None) -> get_element_return_type:
     """
     This function will return "zeuz_failed" if something went wrong, else it will always return a single element
@@ -382,26 +385,8 @@ def Get_Element(step_data_set, driver, query_debug=False, return_all_elements=Fa
         #     CommonUtil.Exception_Handler(sys.exc_info())
 
         if result not in failed_tag_list:
-            if type(result) != list:
-                try:
-                    if driver_type == "selenium":
-                        html = result.parent.execute_script("""
-                            const element = arguments[0];
-                            const template = element.ownerDocument.createElement('template');
-                            // A shallow copy in an inert document skips children and custom element constructors.
-                            return template.content
-                                ? template.content.ownerDocument.importNode(element, false).outerHTML
-                                : element.outerHTML;
-                        """, result)
-                    else:
-                        html = result.get_attribute("outerHTML")
-                    opening_tag = re.match(r'^(?:[^">]|"[^"]*")*>', html)
-                    CommonUtil.ExecLog(sModuleInfo, opening_tag.group() if opening_tag else html, 5)
-                except:
-                    pass
             if save_parameter != "":  # save element to a variable
                 sr.Set_Shared_Variables(save_parameter, result)
-            sr.Set_Shared_Variables("zeuz_element", result)
             return result  # Return on pass
         elif result == "zeuz_failed":
             try:
@@ -422,6 +407,7 @@ def Get_Element(step_data_set, driver, query_debug=False, return_all_elements=Fa
         return CommonUtil.Exception_Handler(sys.exc_info())
 
 
+@vtimed_func("LocateElement.text_filter")
 def text_filter(step_data_set, Filter, element_wait, return_all_elements, playwright_root=None):
     """
     suppose dom has <div>Hello &nbsp;World</div>
@@ -834,6 +820,7 @@ def _construct_xpath_string_from_list(xpath_list):
         return CommonUtil.Exception_Handler(sys.exc_info())
 
 
+@vtimed_func("LocateElement._switch", min_seconds=0.05)
 def _switch(step_data_set):
     "here we switch the global driver to any of the switch call"
     try:
@@ -1024,6 +1011,7 @@ def _switch(step_data_set):
 #         CommonUtil.Exception_Handler(sys.exc_info(), None, "Error could not auto scroll")
 #         return []
 
+@vtimed_func("LocateElement.auto_scroll_appium")
 def auto_scroll_appium(data_set, element_query):
     """
     Cross-platform auto scroll to a scrollable element to find a matching element.
@@ -1162,6 +1150,7 @@ def auto_scroll_appium(data_set, element_query):
         return []
 
 
+@vtimed_func("LocateElement._get_xpath_or_css_element")
 def _get_xpath_or_css_element(element_query, css_xpath,data_set, index_number=None, Filter="", return_all_elements=False, element_wait=None):
     """
     Here, we actually execute the query based on css/xpath and then analyze if there are multiple.
@@ -1178,12 +1167,17 @@ def _get_xpath_or_css_element(element_query, css_xpath,data_set, index_number=No
         if element_wait is None:
             element_wait = int(sr.Get_Shared_Variables("element_wait"))
         end = time.time() + element_wait
+        poll_count = 0
+        find_secs = 0.0
+        filter_secs = 0.0
 
         while True:
+            poll_count += 1
             if css_xpath == "unique" and (driver_type == "appium" or driver_type == "selenium"):  # for unique id
                 try:
                     unique_key = element_query[0]
                     unique_value = element_query[1]
+                    t_find = time.perf_counter()
                     if driver_type == "appium" and (
                         unique_key == "accessibility id"
                         or unique_key == "accessibility-id"
@@ -1220,23 +1214,45 @@ def _get_xpath_or_css_element(element_query, css_xpath,data_set, index_number=No
                             unique_element = generic_driver.find_element(By.XPATH, "//*[contains(@%s,'%s')]" % (unique_key, unique_value))
                         else:
                             unique_element = generic_driver.find_element(By.XPATH, "//*[@%s='%s']" % (unique_key, unique_value))
+                    find_secs += time.perf_counter() - t_find
+                    if _VERBOSE:
+                        vlog(
+                            f"_get_xpath_or_css_element unique ok polls={poll_count} "
+                            f"find={find_secs:.3f}s wait={element_wait}"
+                        )
                     return unique_element
                 except Exception as e:
+                    find_secs += time.perf_counter() - t_find
                     exception_cnd = True
                     continue
             elif css_xpath == "xpath" and driver_type != "xml":
+                t_find = time.perf_counter()
                 all_matching_elements_visible_invisible = generic_driver.find_elements(By.XPATH, element_query)
+                find_secs += time.perf_counter() - t_find
             elif css_xpath == "xpath" and driver_type == "xml":
+                t_find = time.perf_counter()
                 all_matching_elements_visible_invisible = generic_driver.xpath(element_query)
+                find_secs += time.perf_counter() - t_find
             elif css_xpath == "css":
+                t_find = time.perf_counter()
                 all_matching_elements_visible_invisible = generic_driver.find_elements(By.CSS_SELECTOR, element_query)
+                find_secs += time.perf_counter() - t_find
 
+            t_filter = time.perf_counter()
             all_matching_elements = filter_elements(all_matching_elements_visible_invisible, Filter)
+            filter_secs += time.perf_counter() - t_filter
             if all_matching_elements:
                 break
             if time.time() > end:
                 break
         # end of while loop
+
+        if _VERBOSE:
+            match_n = len(all_matching_elements_visible_invisible) if all_matching_elements_visible_invisible else 0
+            vlog(
+                f"_get_xpath_or_css_element {css_xpath} polls={poll_count} matches={match_n} "
+                f"find={find_secs:.3f}s filter={filter_secs:.3f}s wait={element_wait}"
+            )
 
         if exception_cnd:
             return "zeuz_failed"
@@ -1406,7 +1422,12 @@ def _get_xpath_or_css_element(element_query, css_xpath,data_set, index_number=No
         # return "zeuz_failed"
 
 
+@vtimed_func("LocateElement.filter_elements", min_seconds=0.1)
 def filter_elements(all_matching_elements_visible_invisible, Filter):
+    bypass = str(sr.Get_Shared_Variables("zeuz_bypass_hidden_check", log=False)).strip().lower()
+    if bypass in ("yes", "true", "ok", "enable", "1", "enabled"):
+        return all_matching_elements_visible_invisible
+
     # visible, enable
     all_matching_elements = []
     try:
@@ -1472,6 +1493,7 @@ def _playwright_is_visible(locator):
     return locator.is_visible() or locator.locator(":visible").count() > 0
 
 
+@vtimed_func("LocateElement._playwright_get_element")
 def _playwright_get_element(step_data_set, root, return_all_elements=False, element_wait=None):
     """Execute the existing ZeuZ locator grammar with Playwright locators."""
     try:
@@ -1600,7 +1622,6 @@ def _playwright_get_element(step_data_set, root, return_all_elements=False, elem
                     if result != "zeuz_failed":
                         if save_parameter:
                             sr.Set_Shared_Variables(save_parameter, result)
-                        sr.Set_Shared_Variables("zeuz_element", result)
                         return result
                 CommonUtil.ExecLog(
                     MODULE_NAME,
@@ -1613,7 +1634,6 @@ def _playwright_get_element(step_data_set, root, return_all_elements=False, elem
 
         if save_parameter:
             sr.Set_Shared_Variables(save_parameter, result)
-        sr.Set_Shared_Variables("zeuz_element", result)
         return result
     except Exception:
         return CommonUtil.Exception_Handler(sys.exc_info())

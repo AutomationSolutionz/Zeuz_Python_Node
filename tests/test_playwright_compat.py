@@ -2218,7 +2218,6 @@ def test_text_filter_fallback_preserves_normal_lookup(page, monkeypatch):
                    ("index", "element parameter", "-1"), ("chosen", "save parameter", "")]
         assert locate(indexed).get_attribute("id") == "second"
         assert saved["chosen"].get_attribute("id") == "second"
-        assert saved["zeuz_element"].get_attribute("id") == "second"
     finally:
         test_page.close()
 
