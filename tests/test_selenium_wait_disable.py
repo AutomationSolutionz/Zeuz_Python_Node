@@ -43,7 +43,7 @@ def chrome():
 def test_selenium_wait_disable(chrome, monkeypatch, setup, rows, timeout, expected, min_seconds):
     settings = {"common_driver": chrome, "dependency": {"Browser": "Chrome"}}
     monkeypatch.setattr(common_functions.sr, "Test_Shared_Variables", settings.__contains__)
-    monkeypatch.setattr(common_functions.sr, "Get_Shared_Variables", settings.get)
+    monkeypatch.setattr(common_functions.sr, "Get_Shared_Variables", lambda name, **kwargs: settings.get(name))
     monkeypatch.setattr(common_functions.sr, "Set_Shared_Variables", lambda *args: "passed")
     monkeypatch.setattr(LocateElement, "generic_driver", None)
     monkeypatch.setattr(LocateElement, "driver_type", None)

@@ -27,12 +27,12 @@ class InstallerTools:
             style="{",
             datefmt="%Y-%m-%d %H:%M",
         )
-        if not self.logger.handlers:
-            self.console_handler = logging.StreamHandler()
-            self.logger.addHandler(self.console_handler)
-            self.console_handler.setFormatter(self.formatter)
-            # self.file_handler = logging.FileHandler("installer_utils.log", mode="a", encoding="utf-8")
-            # self.logger.addHandler(self.file_handler)
+        # No console handler — installer logs stay out of node stdout/stderr.
+        self.logger.propagate = False
+        # if not self.logger.handlers:
+        #     self.file_handler = logging.FileHandler("installer_utils.log", mode="a", encoding="utf-8")
+        #     self.logger.addHandler(self.file_handler)
+        #     self.file_handler.setFormatter(self.formatter)
 
 
     async def check_python_module_available(self, module_name: str) -> bool:

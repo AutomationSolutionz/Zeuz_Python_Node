@@ -47,6 +47,7 @@ import traceback
 from . import common_functions as common, performance_action  # Functions that are common to all modules
 from Framework.Built_In_Automation.Shared_Resources import BuiltInFunctionSharedResources as sr
 from Framework.Utilities import ConfigModule
+from Framework.Utilities.verbose_log import vtimed, vtimed_func, vlog
 from Framework.Built_In_Automation.Shared_Resources import LocateElement
 from Framework.Utilities import CommonUtil, node_health, node_watchdog, x11_utils
 from Framework.Utilities.CommonUtil import (
@@ -425,6 +426,7 @@ def load_sa_modules(
     return "passed"
 
 
+@vtimed_func("SA.write_browser_logs")
 def write_browser_logs():
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
     try:
@@ -532,6 +534,7 @@ def if_else_log_for_actions(left, next_level_step_data, statement="if"):
     return left + ".... condition matched\n" + "Running actions: " + log_actions
 
 
+@vtimed_func("SA.If_else_action")
 def If_else_action(step_data, data_set_no, executed_results=None):
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
     try:
@@ -812,6 +815,7 @@ def sanitize_deprecated_dataset(value):
     return value
 
 
+@vtimed_func("SA.for_loop_action")
 def for_loop_action(step_data, data_set_no):
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
     try:
@@ -1106,6 +1110,7 @@ def for_loop_action(step_data, data_set_no):
         return CommonUtil.Exception_Handler(sys.exc_info()), []
 
 
+@vtimed_func("SA.While_Loop_Action")
 def While_Loop_Action(step_data, data_set_no):
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
     try:
@@ -1307,18 +1312,20 @@ def ticker_linear_shape(seconds, callable, *args, **kwargs):
         seconds -= 1
 
 
+@vtimed_func("SA.Sequential_Actions")
 def Sequential_Actions(
     step_data,
     test_action_info,
     debug_actions=None,
 ):
     try:
-        step_data = common.unmask_step_data(step_data)
-        step_data = common.adjust_element_parameters(step_data, supported_platforms)  # Parse any mobile platform related fields
-        if step_data in failed_tag_list:
-            return "zeuz_failed"
-        if common.verify_step_data(step_data) in failed_tag_list:
-            return "zeuz_failed"  # Verify step data is in correct format
+        with vtimed("SA.Sequential_Actions.prep"):
+            step_data = common.unmask_step_data(step_data)
+            step_data = common.adjust_element_parameters(step_data, supported_platforms)  # Parse any mobile platform related fields
+            if step_data in failed_tag_list:
+                return "zeuz_failed"
+            if common.verify_step_data(step_data) in failed_tag_list:
+                return "zeuz_failed"  # Verify step data is in correct format
     except:
         return CommonUtil.Exception_Handler(sys.exc_info(), None, "Error during Sequential Actions startup")
 
@@ -1328,7 +1335,7 @@ def Sequential_Actions(
 
     result, skip_for_loop = Run_Sequential_Actions([], debug_actions)
     # empty list means run all, instead of step data we want to send the dataset no's of the step data to run
-    write_browser_logs()
+    # write_browser_logs()
     return result
 
 
@@ -1674,6 +1681,7 @@ def Run_Sequential_Actions(
         return CommonUtil.Exception_Handler(sys.exc_info())
 
 
+@vtimed_func("SA.Loop_Action_Handler")
 def Loop_Action_Handler(data, row, dataset_cnt):
     """ Performs a sub-set of the data set in a loop, similar to a for or while loop """
 
@@ -2173,6 +2181,7 @@ def Loop_Action_Handler(data, row, dataset_cnt):
         return CommonUtil.Exception_Handler(sys.exc_info())
 
 
+@vtimed_func("SA.Conditional_Action_Handler")
 def Conditional_Action_Handler(step_data, dataset_cnt, executed_results=None):
     """ Process conditional actions, called only by Sequential_Actions() """
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
@@ -2568,6 +2577,7 @@ def compare_variable_names(set, dataset):
         CommonUtil.compare_action_varnames = {"left": "Left", "right": "Right"}
 
 
+@vtimed_func("SA.Action_Handler")
 def Action_Handler(_data_set, action_row, _bypass_bug=True):
     """ Finds the appropriate function for the requested action in the step data and executes it """
 
@@ -2681,7 +2691,8 @@ def Action_Handler(_data_set, action_row, _bypass_bug=True):
     # Convert shared variables to their string equivalent
     # if action_name not in skip_conversion_of_shared_variable_for_actions:
     compare_variable_names(True, data_set)
-    data_set = common.shared_variable_to_value(data_set)
+    with vtimed(f"SA.shared_variable_to_value [{action_name}]"):
+        data_set = common.shared_variable_to_value(data_set)
     if data_set in failed_tag_list:
         return "zeuz_failed"
 
@@ -2695,7 +2706,8 @@ def Action_Handler(_data_set, action_row, _bypass_bug=True):
         # Capture the BEFORE-action screen (debug/chatbot only) so the validator can
         # compare it against the AFTER capture taken once the action completes.
         if not use_playwright_worker:
-            CommonUtil.TakeScreenShot(function, pre_action=True)
+            with vtimed(f"SA.TakeScreenShot.pre [{function}]"):
+                CommonUtil.TakeScreenShot(function, pre_action=True)
         start_time = time.perf_counter()
         if pre_sleep:
             time.sleep(pre_sleep)
@@ -2708,9 +2720,11 @@ def Action_Handler(_data_set, action_row, _bypass_bug=True):
                 CommonUtil.TakeScreenShot(function)
                 return value
             run_playwright_action._zeuz_thread_affine = True
-            result = _run_action_with_timeout(run_playwright_action, data_set)
+            with vtimed(f"SA.run_action [{module}.{function}]"):
+                result = _run_action_with_timeout(run_playwright_action, data_set)
         else:
-            result = _run_action_with_timeout(run_function, data_set)  # Execute action, enforcing action_timeout
+            with vtimed(f"SA.run_action [{module}.{function}]"):
+                result = _run_action_with_timeout(run_function, data_set)  # Execute action, enforcing action_timeout
         if module == "selenium":
             _record_selenium_browser(action_name, data_set, result)
         if post_sleep:
@@ -2718,6 +2732,7 @@ def Action_Handler(_data_set, action_row, _bypass_bug=True):
         elif module in CommonUtil.global_sleep and "_all_" in CommonUtil.global_sleep[module]:
             time.sleep(CommonUtil.global_sleep[module]["_all_"]["post"])
         action_duration = round(time.perf_counter() - start_time, 5)
+        vlog(f"SA.action_perf [{action_name}] runtime={action_duration}s")
         CommonUtil.action_perf.append({
             "step_sequence": CommonUtil.current_step_sequence,
             "step_id": CommonUtil.current_step_id ,
@@ -2733,7 +2748,8 @@ def Action_Handler(_data_set, action_row, _bypass_bug=True):
         if performance_action.zeuz_cycle != -1:
             CommonUtil.action_perf[-1]['cycle'] = performance_action.zeuz_cycle
         if not use_playwright_worker:
-            CommonUtil.TakeScreenShot(function)
+            with vtimed(f"SA.TakeScreenShot.post [{function}]"):
+                CommonUtil.TakeScreenShot(function)
         CommonUtil.previous_action_name = CommonUtil.current_action_name
         if _bypass_bug:
             CommonUtil.print_execlog = False

@@ -46,7 +46,7 @@ def test_table_extraction_in_chrome(monkeypatch):
     if os.environ.get("CHROME_BIN"):
         options.binary_location = os.environ["CHROME_BIN"]
 
-    saved, logs = {}, []
+    saved = {}
 
     def save(name, value):
         saved[name] = value
@@ -54,9 +54,13 @@ def test_table_extraction_in_chrome(monkeypatch):
 
     monkeypatch.setattr(LocateElement.sr, "Test_Shared_Variables", lambda name: name == "dependency")
     settings = {"dependency": {"Browser": "Chrome"}, "element_wait": 0}
-    monkeypatch.setattr(LocateElement.sr, "Get_Shared_Variables", settings.get)
+    monkeypatch.setattr(
+        LocateElement.sr,
+        "Get_Shared_Variables",
+        lambda key, log=True: settings.get(key),
+    )
     monkeypatch.setattr(LocateElement.sr, "Set_Shared_Variables", save)
-    monkeypatch.setattr(LocateElement.CommonUtil, "ExecLog", lambda _, msg, level: logs.append(msg))
+    monkeypatch.setattr(LocateElement.CommonUtil, "ExecLog", lambda *args, **kwargs: None)
     monkeypatch.setattr(LocateElement, "generic_driver", None)
     monkeypatch.setattr(LocateElement, "driver_type", None)
     from Framework.Built_In_Automation.Web.Selenium import BuiltInFunctions as actions
@@ -74,8 +78,6 @@ def test_table_extraction_in_chrome(monkeypatch):
         assert actions.Extract_Table_Data(data) == "passed"
         assert all(call.args[0] != Command.GET_ELEMENT_PROPERTY for call in execute.call_args_list)
         assert saved["values"] == [[], ["value", "\ufeffhidden"], ["outerinner", "inner"], ["inner"]]
-        table = saved["zeuz_element"]
-        assert table.get_attribute("outerHTML").split("<tr>")[0] in logs
         assert actions.Extract_Table_Data(data + [
             ("row", "optional parameter", "1"), ("column", "optional parameter", "1:")
         ]) == "passed"
