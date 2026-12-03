@@ -69,7 +69,7 @@ from Framework.Utilities.CommonUtil import (
     skipped_tag_list,
 )
 from Framework.AI.NLP import binary_classification
-from .utils import ChromeForTesting, ChromeExtensionDownloader
+from .utils import ChromeExtensionDownloader
 
 #########################
 #                       #
@@ -722,6 +722,33 @@ def generate_options(browser: str, browser_options: BrowserOptions):
     return options
 
 
+def _system_chrome_binary():
+    """Resolve installed Google Chrome explicitly so Selenium cannot fall back to a downloaded browser."""
+    system = platform.system()
+    if system == "Windows":
+        candidates = [
+            Path(os.environ[root]) / "Google/Chrome/Application/chrome.exe"
+            for root in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA") if os.environ.get(root)
+        ]
+        names = ("chrome.exe",)
+    elif system == "Darwin":
+        executable = Path("Google Chrome.app/Contents/MacOS/Google Chrome")
+        candidates = [Path("/Applications") / executable, Path.home() / "Applications" / executable]
+        names = ("google-chrome",)
+    else:
+        candidates = [Path("/opt/google/chrome/google-chrome")]
+        names = ("google-chrome", "google-chrome-stable")
+
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    for name in names:
+        binary = shutil.which(name)
+        if binary:
+            return binary
+    raise FileNotFoundError("System Google Chrome is required on the Selenium node.")
+
+
 @logger
 def Open_Browser(browser, browser_options: BrowserOptions):
     """Launch browser from options and service object"""
@@ -756,18 +783,10 @@ def Open_Browser(browser, browser_options: BrowserOptions):
         if browser in ("android", "chrome", "chromeheadless"):
             from selenium.webdriver.chrome.service import Service
 
-            chrome_bin = browser_options["chrome"].get("binary_location", None)
-            driver_bin = browser_options["chrome"].get("driver_path", None)
-
-            if chrome_bin and driver_bin:
-                # Use Chrome for Testing binaries
-                service = Service(executable_path=driver_bin)
-                options.binary_location = chrome_bin
-                CommonUtil.ExecLog(sModuleInfo, "Using Chrome for Testing binaries", 1)
-            else:
-                # Use standard ChromeDriverManager
-                service = Service()
-                CommonUtil.ExecLog(sModuleInfo, "Using standard Chrome binaries", 1)
+            service = Service()
+            if browser in ("chrome", "chromeheadless") and not options.debugger_address:
+                options.binary_location = _system_chrome_binary()
+                CommonUtil.ExecLog(sModuleInfo, f"Using system Chrome: {options.binary_location}", 1)
 
             try:
                 selenium_driver = webdriver.Chrome(
@@ -897,6 +916,9 @@ def Go_To_Link_V2(step_data):
             CommonUtil.ExecLog(sModuleInfo, "Added headless argument", 1)
 
         if "chrome" in dependency_browser:
+            if not options.debugger_address:
+                options.binary_location = _system_chrome_binary()
+                CommonUtil.ExecLog(sModuleInfo, f"Using system Chrome: {options.binary_location}", 1)
             selenium_driver = webdriver.Chrome(options=options)
         elif "firefox" in dependency_browser:
             selenium_driver = webdriver.Firefox(options=options)
@@ -1054,7 +1076,6 @@ def Go_To_Link(dataset: Dataset) -> ReturnType:
             browser = None
         driver_id = ""
         chrome_version = None
-        chrome_channel = None
         debug_port = False
 
         for left, mid, right in dataset:
@@ -1121,38 +1142,6 @@ def Go_To_Link(dataset: Dataset) -> ReturnType:
                 ]):
                     debug_port = int(arg.split("=")[1])
                     break
-
-        if dependency["Browser"] in (
-            "Chrome",
-            "ChromeHeadless",
-        ) and not browser_options["chrome"].get("debugger_address", ""):
-            cft = ChromeForTesting()
-
-            if chrome_version:
-                if chrome_version.strip().lower() in ("beta", "dev", "canary"):
-                    chrome_channel = chrome_version.strip().capitalize()
-                    chrome_version = None
-                else:
-                    chrome_version = chrome_version.strip()
-
-            chrome_bin, driver_bin = cft.setup_chrome_for_testing(
-                chrome_version, chrome_channel
-            )
-
-            if chrome_bin and driver_bin:
-                browser_options["chrome"]["binary_location"] = str(chrome_bin)
-                browser_options["chrome"]["driver_path"] = str(driver_bin)
-                CommonUtil.ExecLog(
-                    sModuleInfo,
-                    f"Using Chrome for Testing {chrome_version or 'latest'}",
-                    1,
-                )
-            else:
-                CommonUtil.ExecLog(
-                    sModuleInfo,
-                    "Failed to get Chrome for Testing binaries. Using system Chrome",
-                    2,
-                )
 
         if not driver_id:
             if len(selenium_details.keys()) == 0:
