@@ -101,6 +101,15 @@ declarations = (
     {"name": "data store: insert",                          "function": "data_store_insert",            "screenshot": "none"},
     {"name": "data store: insert column",                   "function": "data_store_insert_column",     "screenshot": "none"},
 
+    # data-store v2 actions
+    {"name": "data store v2: read",                         "function": "data_store_v2_read",           "screenshot": "none"},
+    {"name": "data store v2: get data",                     "function": "data_store_v2_get_data",       "screenshot": "none"},
+    {"name": "data store v2: stats",                        "function": "data_store_v2_get_stats",      "screenshot": "none"},
+    {"name": "data store v2: write",                        "function": "data_store_v2_write",          "screenshot": "none"},
+    {"name": "data store v2: overwrite",                    "function": "data_store_v2_overwrite",      "screenshot": "none"},
+    {"name": "data store v2: insert",                       "function": "data_store_v2_insert",         "screenshot": "none"},
+    {"name": "data store v2: insert column",                "function": "data_store_v2_insert_column",  "screenshot": "none"},
+
 
     # Client specific actions
     {"name": "write into text file",                         "function": "text_write",                            "screenshot": "none" },
