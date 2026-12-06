@@ -6365,6 +6365,409 @@ def data_store_insert_column(data_set):
         return CommonUtil.Exception_Handler(sys.exc_info())
 
 
+def _ds2_headers():
+    headers = RequestFormatter.add_api_key_to_headers({})
+    headers["headers"]["content-type"] = "application/json"
+    headers["headers"]["X-API-KEY"] = ConfigModule.get_config_value("Authentication", "api-key")
+    return headers
+
+
+def _ds2_url(*parts: str) -> str:
+    base = "api/v2/datastore"
+    path = "/".join(p.strip("/") for p in parts if p)
+    return RequestFormatter.form_uri(f"{base}/{path}/" if path else f"{base}/")
+
+
+def _quote_ident(name: str) -> str:
+    name = name.strip()
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_ ]{0,62}$", name):
+        raise ValueError(f"Invalid identifier: {name!r}")
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _sql_str(value) -> str:
+    if value is None:
+        return "NULL"
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _where_to_sql(where: str) -> str:
+    q = where.strip()
+    q = re.sub(r"\$([A-Za-z_][A-Za-z0-9_ ]*)", r"\1", q)
+    return q
+
+
+def _rows_from_sql_result(payload: dict) -> list:
+    cols = payload.get("columns") or []
+    return [dict(zip(cols, row)) for row in (payload.get("rows") or [])]
+
+
+def _run_sql(sql: str, write: bool = False):
+    return RequestFormatter.request(
+        "post",
+        _ds2_url("sql"),
+        data=json.dumps({"sql": sql, "write": write}),
+        verify=False,
+        **_ds2_headers(),
+    )
+
+
+def _get_table(table_name: str):
+    return RequestFormatter.request(
+        "get",
+        _ds2_url(table_name),
+        verify=False,
+        **_ds2_headers(),
+    )
+
+
+# ── DataStore V2 actions ─────────────────────────────────────────────────────
+
+def data_store_v2_read(data_set):
+    """
+    table name              | input parameter    | users
+    where                   | input parameter    | status = 'active'
+    columns                 | optional parameter | name, email
+    data store v2: read     | common action      | result_var
+    """
+    sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
+    try:
+        table_name = columns = var_name = where = ""
+        for left, mid, right in data_set:
+            key = left.strip().lower()
+            if key == "table name":
+                table_name = right.strip()
+            elif key == "where":
+                where = right.strip()
+            elif key == "columns":
+                columns = right.strip()
+            elif mid.strip().lower() == "action" or key == "data store v2: read":
+                var_name = right.strip()
+
+        if not table_name or not var_name:
+            CommonUtil.ExecLog(sModuleInfo, "table name and variable name are required", 3)
+            return "zeuz_failed"
+
+        select_cols = "*"
+        if columns:
+            select_cols = ", ".join(_quote_ident(c.strip()) for c in columns.split(",") if c.strip())
+
+        sql = f"SELECT {select_cols} FROM {_quote_ident(table_name)}"
+        if where:
+            sql += f" WHERE {_where_to_sql(where)}"
+
+        res = _run_sql(sql, write=False)
+        if res.status_code != 200:
+            CommonUtil.ExecLog(sModuleInfo, f"read failed: {res.text}", 3)
+            return "zeuz_failed"
+
+        rows = _rows_from_sql_result(json.loads(res.text))
+        return sr.Set_Shared_Variables(var_name, rows, pretty=True)
+    except Exception:
+        return CommonUtil.Exception_Handler(sys.exc_info())
+
+
+def data_store_v2_get_data(data_set):
+    """
+    table name                 | input parameter    | users
+    columns                    | optional parameter | name, email
+    data store v2: get data    | common action      | result_var
+    """
+    sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
+    try:
+        table_name = columns = variable_name = None
+        for left, mid, right in data_set:
+            key = left.lower().strip()
+            if key == "table name":
+                table_name = right.strip()
+            elif key == "columns":
+                columns = right.strip()
+            elif "get data" in key:
+                variable_name = right.strip()
+
+        if table_name is None or variable_name is None:
+            CommonUtil.ExecLog(sModuleInfo, "Table name and Variable Name both need to be provided", 3)
+            return "zeuz_failed"
+
+        res = _get_table(table_name)
+        if res.status_code != 200:
+            CommonUtil.ExecLog(sModuleInfo, "Unable to get datastore v2 data", 3)
+            return "zeuz_failed"
+
+        payload = json.loads(res.text)
+        rows = payload.get("rows") or []
+        if columns:
+            wanted = [c.strip() for c in columns.split(",") if c.strip()]
+            rows = [{k: r.get(k) for k in wanted} for r in rows]
+
+        sr.Set_Shared_Variables(variable_name, rows, pretty=True)
+        return "passed"
+    except Exception:
+        return CommonUtil.Exception_Handler(sys.exc_info())
+
+
+def data_store_v2_get_stats(data_set):
+    """
+    table name              | input parameter | users
+    data store v2: stats    | common action   | stats_var
+    """
+    sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
+    try:
+        table_name = variable_name = None
+        for left, mid, right in data_set:
+            key = left.lower().strip()
+            if key == "table name":
+                table_name = right.strip()
+            elif "stats" in key:
+                variable_name = right.strip()
+
+        if table_name is None or variable_name is None:
+            CommonUtil.ExecLog(sModuleInfo, "Table name and Variable Name both need to be provided", 3)
+            return "zeuz_failed"
+
+        res = _get_table(table_name)
+        if res.status_code != 200:
+            CommonUtil.ExecLog(sModuleInfo, "Unable to get datastore v2 stats", 3)
+            return "zeuz_failed"
+
+        import pandas as pd
+
+        rows = json.loads(res.text).get("rows") or []
+        if not rows:
+            sr.Set_Shared_Variables(variable_name, {}, pretty=True)
+            return "passed"
+
+        df = pd.DataFrame(rows)
+        if "_id" in df.columns:
+            df = df.drop(columns=["_id"])
+        sr.Set_Shared_Variables(variable_name, df.describe(include="all").to_dict(), pretty=True)
+        return "passed"
+    except Exception:
+        return CommonUtil.Exception_Handler(sys.exc_info())
+
+
+def data_store_v2_write(data_set):
+    """
+    table name              | input parameter    | users
+    where                   | input parameter    | status = 'draft'
+    data                    | element parameter  | city=Dhaka
+    data store v2: write    | common action      | result_var
+    """
+    sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
+    try:
+        table_name = var_name = where = ""
+        data = {}
+        for left, mid, right in data_set:
+            key = left.strip().lower()
+            if key == "table name":
+                table_name = right.strip()
+            elif key == "where":
+                where = right.strip()
+            elif key == "data":
+                col, _, val = right.strip().partition("=")
+                data[col.strip()] = val.strip()
+            elif mid.strip().lower() == "action" or key == "data store v2: write":
+                var_name = right.strip()
+
+        if not table_name or not data:
+            CommonUtil.ExecLog(sModuleInfo, "table name and at least one data row are required", 3)
+            return "zeuz_failed"
+
+        set_clause = ", ".join(f"{_quote_ident(k)} = {_sql_str(v)}" for k, v in data.items())
+        sql = f"UPDATE {_quote_ident(table_name)} SET {set_clause}"
+        if where:
+            sql += f" WHERE {_where_to_sql(where)}"
+
+        res = _run_sql(sql, write=True)
+        if res.status_code != 200:
+            CommonUtil.ExecLog(sModuleInfo, f"write failed: {res.text}", 3)
+            return "zeuz_failed"
+
+        body = json.loads(res.text)
+        if var_name:
+            return sr.Set_Shared_Variables(var_name, body, pretty=True)
+        return "passed"
+    except Exception:
+        return CommonUtil.Exception_Handler(sys.exc_info())
+
+
+def data_store_v2_overwrite(data_set):
+    """
+    table name                 | input parameter      | users
+    data                       | input parameter      | [["Alice","a@x.com"],["Bob","b@x.com"]]
+    columns                    | optional parameter   | name, email
+    data store v2: overwrite   | common action        | response_var
+    """
+    sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
+    try:
+        table_name = var_name = columns_csv = None
+        data = None
+        for left, mid, right in data_set:
+            key = left.strip().lower()
+            if key in ("table name", "table id"):
+                table_name = right.strip()
+            elif key == "data":
+                data = CommonUtil.parse_value_into_object(right.strip())
+            elif key == "columns":
+                columns_csv = right.strip()
+            elif "overwrite" in key:
+                var_name = right.strip()
+
+        if None in (table_name, data, var_name):
+            CommonUtil.ExecLog(sModuleInfo, "table name, data and var_name are required", 3)
+            return "zeuz_failed"
+
+        if not isinstance(data, list):
+            CommonUtil.ExecLog(sModuleInfo, "data must be a list of rows", 3)
+            return "zeuz_failed"
+
+        meta = _get_table(table_name)
+        if meta.status_code != 200:
+            CommonUtil.ExecLog(sModuleInfo, f"table not found: {table_name}", 3)
+            return "zeuz_failed"
+
+        payload = json.loads(meta.text)
+        if columns_csv:
+            col_names = [c.strip() for c in columns_csv.split(",") if c.strip()]
+        else:
+            col_names = [c for c in (payload.get("col_order") or []) if c != "_id"]
+            if not col_names:
+                col_names = [c["name"] for c in payload.get("schema", []) if c["name"] != "_id"]
+
+        statements = [f"DELETE FROM {_quote_ident(table_name)}"]
+        for row in data:
+            if isinstance(row, dict):
+                cols = list(row.keys())
+                vals = [_sql_str(row[c]) for c in cols]
+            else:
+                cols = col_names
+                vals = [_sql_str(cell) for cell in row]
+                if len(vals) != len(cols):
+                    CommonUtil.ExecLog(sModuleInfo, f"row length {len(vals)} != columns {len(cols)}", 3)
+                    return "zeuz_failed"
+            col_sql = ", ".join(_quote_ident(c) for c in cols)
+            statements.append(
+                f"INSERT INTO {_quote_ident(table_name)} ({col_sql}) VALUES ({', '.join(vals)})"
+            )
+
+        res = RequestFormatter.request(
+            "post",
+            _ds2_url(table_name, "write"),
+            data=json.dumps({"sql": statements}),
+            verify=False,
+            **_ds2_headers(),
+        )
+        if res.status_code != 200:
+            CommonUtil.ExecLog(sModuleInfo, f"overwrite failed: {res.text}", 3)
+            return "zeuz_failed"
+        return sr.Set_Shared_Variables(var_name, json.loads(res.text), pretty=True)
+    except Exception:
+        return CommonUtil.Exception_Handler(sys.exc_info())
+
+
+def data_store_v2_insert(data_set):
+    """
+    table name               | input parameter    | users
+    data                     | element parameter  | [{"name":"Alice","email":"a@x.com"}]
+    data store v2: insert    | common action      | response_var
+    """
+    sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
+    try:
+        table_name = var_name = None
+        rows = None
+        for left, mid, right in data_set:
+            key = left.strip().lower()
+            if key == "table name":
+                table_name = right.strip()
+            elif key == "data":
+                rows = CommonUtil.parse_value_into_object(right.strip())
+            elif mid.strip().lower() == "action" or "insert" in key:
+                var_name = right.strip()
+
+        if not table_name or rows is None:
+            CommonUtil.ExecLog(sModuleInfo, "table name and data are required", 3)
+            return "zeuz_failed"
+
+        if isinstance(rows, dict):
+            rows = [rows]
+        if not isinstance(rows, list) or not rows:
+            CommonUtil.ExecLog(sModuleInfo, "data must be a non-empty list/dict", 3)
+            return "zeuz_failed"
+
+        statements = []
+        for row in rows:
+            if not isinstance(row, dict):
+                CommonUtil.ExecLog(sModuleInfo, "each inserted row must be a dict of column→value", 3)
+                return "zeuz_failed"
+            cols = list(row.keys())
+            col_sql = ", ".join(_quote_ident(c) for c in cols)
+            val_sql = ", ".join(_sql_str(row[c]) for c in cols)
+            statements.append(
+                f"INSERT INTO {_quote_ident(table_name)} ({col_sql}) VALUES ({val_sql})"
+            )
+
+        res = RequestFormatter.request(
+            "post",
+            _ds2_url(table_name, "write"),
+            data=json.dumps({"sql": statements}),
+            verify=False,
+            **_ds2_headers(),
+        )
+        if res.status_code == 200:
+            CommonUtil.ExecLog(sModuleInfo, "data inserted successfully", 1)
+            if var_name:
+                return sr.Set_Shared_Variables(var_name, json.loads(res.text), pretty=True)
+            return "passed"
+        CommonUtil.ExecLog(sModuleInfo, f"Can't insert: {res.text}", 3)
+        return "zeuz_failed"
+    except Exception:
+        return CommonUtil.Exception_Handler(sys.exc_info())
+
+
+def data_store_v2_insert_column(data_set):
+    """
+    table name                      | input parameter     | users
+    data                            | element parameter   | email
+    type                            | optional parameter  | TEXT
+    data store v2: insert column    | common action       | response_var
+    """
+    sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
+    try:
+        table_name = col_name = var_name = ""
+        col_type = "TEXT"
+        for left, mid, right in data_set:
+            key = left.strip().lower()
+            if key == "table name":
+                table_name = right.strip()
+            elif key == "data":
+                col_name = right.strip()
+            elif key == "type":
+                col_type = right.strip() or "TEXT"
+            elif mid.strip().lower() == "action" or "insert column" in key:
+                var_name = right.strip()
+
+        if not table_name or not col_name:
+            CommonUtil.ExecLog(sModuleInfo, "table name and column name (data) are required", 3)
+            return "zeuz_failed"
+
+        res = RequestFormatter.request(
+            "post",
+            _ds2_url(table_name, "column"),
+            data=json.dumps({"name": col_name, "type": col_type}),
+            verify=False,
+            **_ds2_headers(),
+        )
+        if res.status_code in (200, 201):
+            CommonUtil.ExecLog(sModuleInfo, "column inserted successfully", 1)
+            if var_name:
+                return sr.Set_Shared_Variables(var_name, json.loads(res.text), pretty=True)
+            return "passed"
+        CommonUtil.ExecLog(sModuleInfo, f"Can't insert column: {res.text}", 3)
+        return "zeuz_failed"
+    except Exception:
+        return CommonUtil.Exception_Handler(sys.exc_info())
+
+
 @logger
 def xml_to_dict(data_set):
     """
