@@ -53,6 +53,7 @@ import json
 
 import html
 from selenium import webdriver
+from appium.webdriver.webdriver import WebDriver as AppiumDriver
 import time
 from datetime import datetime
 
@@ -626,6 +627,26 @@ def Sleep(data_set):
         return CommonUtil.Exception_Handler(sys.exc_info())
 
 
+def _selenium_element_disappeared(data_set, driver, timeout):
+    # An implicit wait would make every successful absence check wait for an element to appear.
+    implicit_wait = driver.timeouts.implicit_wait
+    if implicit_wait:
+        driver.implicitly_wait(0)
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            element = LocateElement.Get_Element(data_set, driver, single_attempt=True)
+            if element in failed_tag_list or element == []:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.5, remaining))
+    finally:
+        if implicit_wait:
+            driver.implicitly_wait(implicit_wait)
+
+
 @logger
 def Wait_For_Element(data_set):
     """ Continuously monitors an element for a specified amount of time and returns pass when it's state is changed """
@@ -664,6 +685,10 @@ def Wait_For_Element(data_set):
                 CommonUtil.ExecLog(sModuleInfo, "Element did not appear", 3)
                 return "zeuz_failed"
 
+        elif isinstance(common_driver, webdriver.Remote) and not isinstance(common_driver, AppiumDriver):
+            if _selenium_element_disappeared(data_set, common_driver, timeout_duration):
+                CommonUtil.ExecLog(sModuleInfo, "Element disappeared", 1)
+                return "passed"
         else:
             start = time.time()
             while time.time() <= start + timeout_duration:
@@ -672,8 +697,8 @@ def Wait_For_Element(data_set):
                     CommonUtil.ExecLog(sModuleInfo, "Element disappeared", 1)
                     return "passed"
                 time.sleep(timeout_duration/10)
-            CommonUtil.ExecLog(sModuleInfo, "Element did not disappear", 3)
-            return "zeuz_failed"
+        CommonUtil.ExecLog(sModuleInfo, "Element did not disappear", 3)
+        return "zeuz_failed"
 
     except Exception:
         return CommonUtil.Exception_Handler(sys.exc_info())

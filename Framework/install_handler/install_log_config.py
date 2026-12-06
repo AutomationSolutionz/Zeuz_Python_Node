@@ -1,9 +1,8 @@
 """
 Shared config and logger for the install handler.
-Used by installer modules for console + (when set up) rotating file logging.
+Used by installer modules for rotating file logging (no console output).
 """
 import logging
-import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -44,7 +43,7 @@ def get_logger() -> logging.Logger:
 
 def setup_installer_logging(log_dir: Path | None = None) -> None:
     """
-    Attach console and (optionally) rotating file handler to the installer logger.
+    Attach rotating file handler to the installer logger (file only, no console).
     Safe to call multiple times; avoids duplicate handlers.
 
     Under no circumstances does this function raise. If anything fails (e.g. log
@@ -60,6 +59,7 @@ def setup_installer_logging(log_dir: Path | None = None) -> None:
 
         logger = logging.getLogger(INSTALLER_LOGGER_NAME)
         logger.setLevel(logging.DEBUG)
+        logger.propagate = False  # never bubble up to root/console
         # Keep INFO message-only, but add level for WARNING+ (warnings/errors/exception).
         formatter = ConditionalLevelFormatter(LOG_FORMAT, style="{", datefmt=LOG_DATE_FMT)
 
@@ -67,13 +67,7 @@ def setup_installer_logging(log_dir: Path | None = None) -> None:
         for h in list(logger.handlers):
             logger.removeHandler(h)
 
-        # Console (always)
-        console = logging.StreamHandler(sys.stderr)
-        console.setFormatter(formatter)
-        logger.addHandler(console)
-
-        # Rotating file: only if we can create the dir and open the file.
-        # On any failure we keep console-only; never re-raise.
+        # File only — do not print installer logs to the console.
         try:
             effective_dir.mkdir(parents=True, exist_ok=True)
             log_file = effective_dir / INSTALLER_LOG_FILENAME
@@ -93,7 +87,7 @@ def setup_installer_logging(log_dir: Path | None = None) -> None:
             logger.addHandler(file_handler)
         except Exception:
             # File logging unavailable (permissions, read-only, disk full, etc.)
-            logger.warning("Installer file logging disabled (could not create log file)")
+            pass
     except Exception:
         # Do not re-raise. Node and installer must never be interrupted.
-        print("[installer] Logging setup failed; continuing without installer log.", file=sys.stderr)
+        pass
