@@ -489,14 +489,21 @@ def _write_console(rows):
 
 @vtimed_func("SA.write_browser_logs")
 def write_browser_logs(_data_set=(), *, step_end=True):
+    if browser_processes.action_cancelled():
+        return
     try:
         pw = sys.modules.get("Framework.Built_In_Automation.Web.Playwright.BuiltInFunctions")
         enabled = _console_enabled()
         if pw is not None:
             pw.flush_bridge_logs(_write_console if enabled else None, force=step_end)
+        driver = sr.Get_Shared_Variables("selenium_driver", log=False)
+        native = sys.modules.get("Framework.Built_In_Automation.Web.Selenium.BuiltInFunctions")
+        if native is not None and native.flush_driver_logs(
+            driver, _write_console if enabled else None, force=step_end
+        ):
+            return
         if not step_end or not enabled:
             return
-        driver = sr.Get_Shared_Variables("selenium_driver", log=False)
         # Reading the bridge again would consume the raw reader's saved records.
         if pw is not None and any(
             state.get("selenium_bridge") is driver for state in pw._browser_state.playwright_details.values()
@@ -515,7 +522,9 @@ def _flush_step_logs():
     # Never replace a failed action's exception with an error scheduling logging.
     try:
         driver = sr.Get_Shared_Variables("selenium_driver", log=False)
+        native = sys.modules.get("Framework.Built_In_Automation.Web.Selenium.BuiltInFunctions")
         if ((_action_worker is not None and _action_worker.owns_playwright)
+                or (native is not None and native._session().selenium_details)
                 or callable(getattr(driver, "get_log", None))):
             _run_action_with_timeout(write_browser_logs, [])
     except Exception as error:
@@ -2793,22 +2802,23 @@ def Action_Handler(_data_set, action_row, _bypass_bug=True):
             time.sleep(pre_sleep)
         elif module in CommonUtil.global_sleep and "_all_" in CommonUtil.global_sleep[module]:
             time.sleep(CommonUtil.global_sleep[module]["_all_"]["pre"])
-        if use_playwright_worker:
-            def run_playwright_action(rows):
-                CommonUtil.TakeScreenShot(function, pre_action=True)
+        action = run_function
+        if use_playwright_worker or module == "selenium":
+            def run_browser_action(rows):
+                if use_playwright_worker:
+                    CommonUtil.TakeScreenShot(function, pre_action=True)
                 try:
                     value = run_function(rows)
-                    CommonUtil.TakeScreenShot(function)
+                    if use_playwright_worker:
+                        CommonUtil.TakeScreenShot(function)
                     return value
                 finally:
                     # Long loops may go minutes without a step boundary.
                     write_browser_logs(step_end=False)
-            run_playwright_action._zeuz_thread_affine = True
-            with vtimed(f"SA.run_action [{module}.{function}]"):
-                result = _run_action_with_timeout(run_playwright_action, data_set)
-        else:
-            with vtimed(f"SA.run_action [{module}.{function}]"):
-                result = _run_action_with_timeout(run_function, data_set)  # Execute action, enforcing action_timeout
+            run_browser_action._zeuz_thread_affine = use_playwright_worker
+            action = run_browser_action
+        with vtimed(f"SA.run_action [{module}.{function}]"):
+            result = _run_action_with_timeout(action, data_set)
         if module == "selenium":
             _record_selenium_browser(action_name, data_set, result)
         if post_sleep:

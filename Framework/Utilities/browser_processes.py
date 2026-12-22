@@ -53,9 +53,13 @@ def parallel():
     return in_journey() or getattr(CommonUtil, "load_testing", False)
 
 
-def check_launch():
+def action_cancelled():
     action = getattr(_local, "action", None)
-    if action is not None and action.cancelled.is_set():
+    return action is not None and action.cancelled.is_set()
+
+
+def check_launch():
+    if action_cancelled():
         raise RuntimeError("Browser launch cancelled after action timeout")
 
 

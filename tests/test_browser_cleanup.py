@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
 import pytest
@@ -633,12 +634,13 @@ def test_real_parallel_browser_survives_failed_sibling(
             assert node.Open_Browser("ChromeHeadless", chrome) == "passed"
             driver = node.get_driver()
             driver.get(f"data:text/html,<title>{title}</title>")
+            driver.execute_script("console.error(arguments[0])", title)
         else:
             state = pw._launch([])
             state["page"].set_content(f"<title>{title}</title>")
             driver = state["selenium_bridge"]
             state["page"].evaluate("text => console.error(text)", title)
-            actions.write_browser_logs()
+        actions.write_browser_logs()
         owned[index] = processes.track_driver(driver)
         barrier.wait(timeout=15)
         assert (
@@ -647,10 +649,9 @@ def test_real_parallel_browser_survives_failed_sibling(
             is main.shared.Get_Shared_Variables("selenium_driver")
         )
         assert driver.title == title
-        if backend == "playwright":
-            records = driver.get_log("browser")
-            assert any(title in row["message"] for row in records)
-            assert all(f"worker-{1-index}" not in row["message"] for row in records)
+        records = driver.get_log("browser")
+        assert any(title in row["message"] for row in records)
+        assert all(f"worker-{1 - index}" not in row["message"] for row in records)
         if index == 0:
             raise RuntimeError("failed journey")
         assert first_cleaned.wait(15)
@@ -754,6 +755,9 @@ def test_real_selenium_deadline_spares_retained_sibling(chrome, node):
     for name in ("a", "b"):
         assert node.Open_Browser("ChromeHeadless", chrome, name) == "passed"
         node.get_driver().get(f"data:text/html,<title>{name}</title>")
+        node.get_driver().execute_script("console.error(arguments[0])", "log-" + name)
+    actions.write_browser_logs()
+    streams = [d["logs"]._files["browser"] for d in node.selenium_details.values()]
     owned = processes.snapshot()
 
     def hang(_):
@@ -762,7 +766,201 @@ def test_real_selenium_deadline_spares_retained_sibling(chrome, node):
     main.shared.shared_variables["action_timeout"] = 0.25
     assert actions._run_action_with_timeout(hang, []) == "zeuz_failed"
     assert node.selenium_details["a"]["driver"].title == "a"
+    assert any(
+        "log-a" in r["message"]
+        for r in node.selenium_details["a"]["driver"].get_log("browser")
+    )
     assert not processes._live({node.selenium_details["b"]["process"]})
     main.cleanup_driver_instances()
+    assert all(stream.closed for stream in streams)
     assert owned and not processes._live(owned)
     assert not actions.node_health.stuck_threads()
+
+
+def test_real_selenium_logs_across_retained_cases(
+    deployment, chrome, node, monkeypatch
+):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header(
+                "Content-Type", "text/html" if self.path == "/" else "application/json"
+            )
+            self.end_headers()
+            self.wfile.write(b'{"value":42}')
+
+    events, deliver = deployment
+    main.shared.shared_variables["zeuz_browser_driver"] = "selenium"
+    options = node.generate_options
+
+    def with_performance(*args):
+        opts = options(*args)
+        opts.set_capability("goog:loggingPrefs", {"performance": "ALL"})
+        return opts
+
+    monkeypatch.setattr(node, "generate_options", with_performance)
+    saved = []
+    owned = set()
+
+    def case(*args):
+        assert main._auto_teardown_mode() == "off"
+        main.shared.shared_variables["zeuz_collect_browser_log"] = False
+        if not saved:
+            assert node.Open_Browser("ChromeHeadless", chrome) == "passed"
+            driver = node.get_driver()
+            driver.get(f"http://127.0.0.1:{server.server_port}/")
+            driver.add_cookie({"name": "login", "value": "retained"})
+            driver.execute_script("console.error('first-case')")
+            actions.write_browser_logs()
+            assert (
+                node.capture_network_log(
+                    [("capture network log", "selenium action", "start")]
+                )
+                == "passed"
+            )
+            for i in range(3):
+                driver.execute_script(
+                    "return fetch('/api/'+arguments[0]).then(r=>r.text())", i
+                )
+                actions.write_browser_logs()
+            assert not type(driver).get_log(driver, "browser")
+            saved.append(driver)
+            owned.update(processes.snapshot())
+        else:
+            driver = node.get_driver()
+            assert driver is saved[0]
+            assert driver.get_cookie("login")["value"] == "retained"
+            assert (
+                node.capture_network_log(
+                    [
+                        ("capture network log", "selenium action", "stop"),
+                        ("include response body", "input parameter", "true"),
+                        ("save", "input parameter", "captured"),
+                    ]
+                )
+                == "passed"
+            )
+            rows = main.shared.shared_variables["captured"]
+            assert [r["body"] for r in rows] == ['{"value":42}'] * 3
+            assert (
+                sum("first-case" in r["message"] for r in driver.get_log("browser"))
+                == 1
+            )
+            assert driver.get_log("browser") == []
+            events.append("reused")
+        main.shared.Clean_Up_Shared_Variables("run")
+
+    monkeypatch.setattr(main, "run_test_case", case)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            assert deliver("TEST-1", selection=None) == "pass"
+            assert owned and processes._live(owned)
+            assert deliver("TEST-2") == "pass"
+        finally:
+            server.shutdown()
+            thread.join()
+    assert events[-4:] == ["reused", "verified", "Complete", "upload"]
+    assert not processes._live(owned)
+
+
+def test_real_selenium_long_screenshot_preserves_window(chrome, node, tmp_path):
+    from PIL import Image
+
+    assert node.Open_Browser("ChromeHeadless", chrome) == "passed"
+    driver = node.get_driver()
+    driver.set_window_size(640, 700)
+    driver.get(
+        "data:text/html,<!doctype html><body style='margin:0;height:22000px;background:linear-gradient(red,blue)'>"
+    )
+    original = driver.get_window_size()
+    path = tmp_path / "full.png"
+    node.save_screenshot(driver, path)
+    assert driver.get_window_size() == original
+    with Image.open(path) as image:
+        assert image.height <= 16384
+        assert image.height * image.width <= 16_000_000
+        assert image.getpixel((10, 10))[0] > 240
+        assert image.getpixel((10, image.height - 10))[2] > 240
+
+
+def test_screenshot_failure_restores_retained_window(node, monkeypatch):
+    sizes = []
+
+    def fail(*args):
+        raise RuntimeError("capture failed")
+
+    driver = SimpleNamespace(
+        get_window_size=lambda: {"width": 800, "height": 600},
+        execute_script=lambda _: [1200, 2400, 1],
+        set_window_size=lambda *size: sizes.append(size),
+        find_element=fail,
+    )
+    monkeypatch.setattr(node.time, "sleep", lambda _: None)
+    with pytest.raises(RuntimeError, match="capture failed"):
+        node.save_screenshot(driver, "unused.png")
+    assert sizes == [(1200, 2400), (800, 600)]
+    driver.execute_script = lambda _: [1200, 6000, 2]
+    with pytest.raises(ValueError, match="safe image size"):
+        node.save_screenshot(driver, "unused.png")
+    assert len(sizes) == 2
+
+
+def test_element_list_keeps_live_handles_without_serializing_them(node, monkeypatch):
+    class Element:
+        def __repr__(self):
+            pytest.fail("serialized WebElement")
+
+    handles = [Element(), Element()]
+    monkeypatch.setattr(node.LocateElement, "Get_Element", lambda *a, **kw: handles)
+    assert (
+        node.save_web_elements_in_list(
+            [
+                ("target", "target parameter", 'tag="a"'),
+                ("save web elements in list", "selenium action", "items"),
+            ]
+        )
+        == "passed"
+    )
+    assert main.shared.shared_variables["items"] is handles
+
+
+@pytest.mark.parametrize(
+    "paired, expected", [("yes", [["a", "x"], ["b"]]), ("no", [["a", "b"]])]
+)
+def test_attribute_list_extracts_one_column_at_a_time(
+    node, monkeypatch, paired, expected
+):
+    read = []
+
+    class Element:
+        def __init__(self, value):
+            self.value = value
+
+        @property
+        def text(self):
+            read.append(self.value)
+            return self.value
+
+    def locate(rows, parent, return_all_elements=False):
+        if not return_all_elements:
+            return object()
+        if rows[0][-1] == "a":
+            return [Element("a"), Element("b")]
+        assert read == ["a", "b"]
+        return [Element("x")]
+
+    monkeypatch.setattr(node.LocateElement, "Get_Element", locate)
+    assert (
+        node.save_attribute_values_in_list(
+            [
+                ("attributes", "target parameter", 'tag="a",\nreturn="text"'),
+                ("attributes", "target parameter", 'tag="span",\nreturn="text"'),
+                ("paired", "optional parameter", paired),
+                ("save attribute values in list", "selenium action", "items"),
+            ]
+        )
+        == "passed"
+    )
+    assert main.shared.shared_variables["items"] == expected

@@ -1,5 +1,7 @@
 """Regression coverage for the two independent ChromeDriver log queues."""
 
+import json
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -8,7 +10,7 @@ from Framework.Built_In_Automation.Sequential_Actions import (
     sequential_actions as actions,
 )
 from Framework.Built_In_Automation.Web.Playwright import BuiltInFunctions as pw
-from Framework.Built_In_Automation.Web.Playwright import driver_logs
+from Framework.Built_In_Automation.Web import driver_logs
 
 
 class Driver:
@@ -63,7 +65,7 @@ def bridge(key="goog:loggingPrefs", level="ALL"):
     return {
         "selenium_bridge": driver,
         "selenium_capabilities": caps,
-        "bridge_logs": driver_logs.BridgeLogs(driver, caps),
+        "bridge_logs": driver_logs.DriverLogs(driver, caps),
         "context": SimpleNamespace(pages=[]),
         "network": [],
         "capturing_network": False,
@@ -251,3 +253,227 @@ def test_step_finally_restores_selenium_console_collection(monkeypatch, fail):
     actions.sr.shared_variables["zeuz_collect_browser_log"] = "off"
     actions.write_browser_logs()
     assert driver.reads == ["browser"]
+
+
+@pytest.fixture
+def native(monkeypatch):
+    monkeypatch.setattr(
+        actions.sr, "shared_variables", {"dependency": {"Browser": "ChromeHeadless"}}
+    )
+    from Framework.Built_In_Automation.Web.Selenium import BuiltInFunctions as node
+
+    monkeypatch.setattr(node, "selenium_details", {})
+    monkeypatch.setattr(node, "current_driver_id", None)
+    monkeypatch.setattr(node, "selenium_driver", None)
+    monkeypatch.setattr(node.CommonUtil, "load_testing", False)
+    output = []
+    monkeypatch.setattr(
+        node.CommonUtil,
+        "ExecLog",
+        lambda mod, msg, level=1, **kw: output.append((msg, level, kw)),
+    )
+    driver = Driver()
+    node._register_driver(
+        "first",
+        driver=driver,
+        log_capabilities={"goog:loggingPrefs": {"performance": "ALL"}},
+    )
+    actions.sr.shared_variables.update(selenium_driver=driver, zeuz_auto_teardown=False)
+    try:
+        yield node, driver, output
+    finally:
+        for detail in node.selenium_details.values():
+            node._quit_driver(detail)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_native_logs_survive_reuse_and_drain_inactive_drivers(native, enabled):
+    node, first, output = native
+    actions.sr.shared_variables["zeuz_collect_browser_log"] = enabled
+    first.emit("browser", "one")
+    actions.write_browser_logs(step_end=False)
+    node._register_driver("first", driver=first)
+    first.emit("browser", "two")
+    first.emit("performance", "network")
+    second = Driver()
+    node._register_driver(
+        "second",
+        driver=second,
+        log_capabilities={"ms:loggingPrefs": {"performance": "OFF"}},
+    )
+    actions.sr.shared_variables["selenium_driver"] = second
+    second.emit("browser", "other")
+    actions.write_browser_logs(step_end=False)
+    actions.write_browser_logs(step_end=False)
+    assert second.reads == ["browser"]
+    assert first.queues
+    actions.write_browser_logs()
+    assert not first.queues and not second.queues
+    assert first.get_log("performance")[0]["message"] == "network"
+    assert [r["message"] for r in first.get_log("browser")] == ["one", "two"]
+    assert first.get_log("browser") == []
+    assert second.get_log("browser")[0]["message"] == "other"
+    assert [m for m, level, _ in output if level == 6] == (
+        ["one", "other", "two"] if enabled else []
+    )
+
+
+def test_native_failed_replacement_quit_releases_archives(native):
+    node, driver, _ = native
+    driver.emit("browser", "previous")
+    actions.write_browser_logs()
+    stream = node.selenium_details["first"]["logs"]._files["browser"]
+
+    def fail():
+        raise RuntimeError("quit failed")
+
+    driver.quit = fail
+    replacement = Driver()
+    node._register_driver("first", driver=replacement, log_capabilities={})
+    assert stream.closed
+    assert node.get_driver() is replacement
+    assert replacement.get_log("browser") == []
+
+
+def test_close_does_not_wait_for_a_stuck_driver_read():
+    entered, finish = threading.Event(), threading.Event()
+
+    class SlowDriver(Driver):
+        def get_log(self, kind):
+            if kind == "performance":
+                entered.set()
+                finish.wait(5)
+            return super().get_log(kind)
+
+    driver = SlowDriver()
+    logs = driver_logs.DriverLogs(driver, {})
+    driver.emit("browser", "old")
+    logs.drain("browser")
+    stream = logs._files["browser"]
+    driver.emit("performance", "late")
+    reader = threading.Thread(target=logs.drain, args=("performance",))
+    reader.start()
+    closer = threading.Thread(target=logs.close, args=(driver,))
+    try:
+        assert entered.wait(2)
+        closer.start()
+        closer.join(1)
+        assert not closer.is_alive() and stream.closed
+    finally:
+        finish.set()
+        reader.join()
+    assert not logs._files
+
+
+@pytest.mark.parametrize("include_body", [True, False])
+def test_native_capture_filters_archived_and_live_events(native, include_body):
+    node, driver, output = native
+    fetched = []
+
+    def body(command, params):
+        assert command == "Network.getResponseBody"
+        fetched.append(params["requestId"])
+        return {"body": "private payload"}
+
+    driver.execute_cdp_cmd = body
+
+    def emit(event, identifier, **params):
+        message = {
+            "method": "Network." + event,
+            "params": dict(params, requestId=identifier),
+        }
+        driver.emit("performance", json.dumps({"message": message}))
+
+    driver.emit("browser", "keep")
+    driver.emit("performance", "obsolete")
+    actions.write_browser_logs()
+    old = node.selenium_details["first"]["logs"]._files["performance"]
+    assert (
+        node.capture_network_log([("capture network log", "action", "start")])
+        == "passed"
+    )
+    assert old.closed
+    for i in range(6):
+        emit("requestWillBeSent", i, request={"method": "POST" if i == 2 else "GET"})
+    actions.write_browser_logs()
+    for i, url in enumerate(
+        [
+            "api.test/a",
+            "api.test/x.js",
+            "api.test/b",
+            "other.test/a",
+            "api.test/c",
+            "api.test/d",
+        ]
+    ):
+        emit(
+            "responseReceived",
+            i,
+            type="Fetch",
+            response={
+                "url": "https://" + url,
+                "mimeType": "application/json",
+                "status": 404 if i == 4 else 201,
+            },
+        )
+        if i == 1:
+            actions.write_browser_logs()
+    assert (
+        node.capture_network_log(
+            [
+                ("capture network log", "action", "stop"),
+                ("filter domain", "input parameter", "api.test"),
+                ("include request method", "input parameter", "GET"),
+                ("include status code", "input parameter", "200-202"),
+                ("include response body", "input parameter", str(include_body)),
+                ("save", "input parameter", "collected"),
+            ]
+        )
+        == "passed"
+    )
+    rows = actions.sr.shared_variables["collected"]
+    assert [r["url"] for r in rows] == ["https://api.test/a", "https://api.test/d"]
+    assert [r.get("body") for r in rows] == [
+        "private payload" if include_body else None
+    ] * 2
+    assert fetched == ([0, 5] if include_body else [])
+    assert "private payload" not in str(output)
+    assert driver.get_log("performance") == []
+    assert driver.get_log("browser")[0]["message"] == "keep"
+
+
+def test_native_stop_without_save_discards_without_parsing(native, monkeypatch):
+    node, driver, _ = native
+    driver.emit("performance", "archived")
+    actions.write_browser_logs()
+    stream = node.selenium_details["first"]["logs"]._files["performance"]
+    driver.emit("performance", "live")
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            driver_logs.json, "loads", lambda *_: pytest.fail("parsed discarded entry")
+        )
+        assert (
+            node.capture_network_log(
+                [
+                    ("capture network log", "action", "stop"),
+                    ("include response body", "input parameter", "true"),
+                ]
+            )
+            == "passed"
+        )
+    assert stream.closed and driver.get_log("performance") == []
+
+
+def test_expired_action_cannot_drain_the_next_session(native):
+    node, driver, _ = native
+    processes = node.browser_processes
+    action = processes.Action()
+    root = object()
+    node.selenium_details["first"]["process"] = root
+    with processes.action_scope(action, None):
+        actions.write_browser_logs()
+        assert action.target is root
+        action.cancelled.set()
+        driver.emit("browser", "subsequent action")
+        actions.write_browser_logs()
+        assert driver.queues["browser"][0]["message"] == "subsequent action"

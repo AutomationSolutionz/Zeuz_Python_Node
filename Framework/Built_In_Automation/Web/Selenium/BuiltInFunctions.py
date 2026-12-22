@@ -18,6 +18,7 @@ import sys, os, time, inspect, shutil, subprocess, json, re
 import socket
 import threading
 from types import SimpleNamespace
+from contextlib import nullcontext
 import requests
 import psutil
 import pyperclip
@@ -71,6 +72,7 @@ from Framework.Utilities.CommonUtil import (
     skipped_tag_list,
 )
 from Framework.AI.NLP import binary_classification
+from ..driver_logs import DriverLogs
 from .utils import ChromeForTesting, ChromeExtensionDownloader
 
 #########################
@@ -540,7 +542,7 @@ def Open_Electron_App(data_set):
 
             service = Service(driver_bin_path)
             selenium_driver = webdriver.Chrome(options=opts, service=service)
-            _register_driver(driver_id, electron_port, driver=selenium_driver)
+            _register_driver(driver_id, electron_port, driver=selenium_driver, log_capabilities=opts.capabilities)
             selenium_driver.implicitly_wait(0.5)
             CommonUtil.ExecLog(sModuleInfo, "Started Electron App", 1)
             Shared_Resources.Set_Shared_Variables("selenium_driver", selenium_driver)
@@ -746,7 +748,41 @@ def generate_options(browser: str, browser_options: BrowserOptions):
     return options
 
 
-def _register_driver(driver_id, debug_port=None, *, driver=None):
+def _quit_driver(detail):
+    driver = detail["driver"]
+    try:
+        browser_processes.close_with_timeout(driver.quit, "WebDriver quit")
+    finally:
+        if detail.get("logs") is not None:
+            detail["logs"].close(driver)
+
+
+def flush_driver_logs(driver, write_console, *, force):
+    """Only inspect drivers owned by the calling journey, including inactive IDs at step end."""
+    session = _session()
+    with _session_lock:
+        details = list(session.selenium_details.values())
+    managed = False
+    for detail in details:
+        logs = detail.get("logs")
+        if logs is None:
+            continue
+        if detail["driver"] is driver:
+            managed = True
+        if browser_processes.action_cancelled():
+            return True
+        if force or detail["driver"] is session.selenium_driver:
+            # A blocked log command at step end belongs to this driver only.
+            browser_processes.using_browser(detail.get("process"))
+            logs.flush(write_console, _warn_log, force=force)
+    return managed
+
+
+def _warn_log(message, level):
+    CommonUtil.ExecLog(MODULE_NAME, message, level)
+
+
+def _register_driver(driver_id, debug_port=None, *, driver=None, log_capabilities=None):
     session = _session()
     if driver is None:
         driver = session.selenium_driver
@@ -754,10 +790,16 @@ def _register_driver(driver_id, debug_port=None, *, driver=None):
         root = browser_processes.track_driver(driver)
         with _session_lock:
             browser_processes.check_launch()
-            previous = session.selenium_details.get(driver_id, {}).get("driver")
-            session.selenium_details[driver_id] = {
+            previous = session.selenium_details.get(driver_id)
+            detail = {
                 "driver": driver, "remote-debugging-port": debug_port, "process": root
             }
+            # ChromeDriver does not echo loggingPrefs in the negotiated capabilities.
+            if previous and previous["driver"] is driver:
+                detail["logs"] = previous.get("logs")
+            elif log_capabilities is not None and callable(getattr(driver, "get_log", None)):
+                detail["logs"] = DriverLogs(driver, log_capabilities)
+            session.selenium_details[driver_id] = detail
             session.selenium_driver = driver
             session.current_driver_id = driver_id
             if session is not sys.modules[__name__]:
@@ -766,9 +808,9 @@ def _register_driver(driver_id, debug_port=None, *, driver=None):
         browser_processes.close_with_timeout(driver.quit, "Discard late WebDriver")
         raise
     browser_processes.using_browser(root)
-    if previous is not None and previous is not driver:
+    if previous is not None and previous["driver"] is not driver:
         try:
-            browser_processes.close_with_timeout(previous.quit, "WebDriver quit")
+            _quit_driver(previous)
         except Exception as error:
             CommonUtil.ExecLog(MODULE_NAME, f"Unable to close previous driver '{driver_id}': {error}", 2)
 
@@ -874,7 +916,9 @@ def Open_Browser(browser, browser_options: BrowserOptions, driver_id="default", 
             )
             return "zeuz_failed"
 
-        _register_driver(driver_id, debug_port, driver=selenium_driver)
+        chromium = browser in ("android", "chrome", "chromeheadless", "microsoft edge chromium", "edgechromiumheadless")
+        _register_driver(driver_id, debug_port, driver=selenium_driver,
+                         log_capabilities=getattr(options, "capabilities", {}) if chromium else None)
         CommonUtil.ExecLog(sModuleInfo, f"Started {browser} browser", 1)
         Shared_Resources.Set_Shared_Variables("selenium_driver", selenium_driver)
         CommonUtil.set_screenshot_vars(Shared_Resources.Shared_Variable_Export())
@@ -953,7 +997,8 @@ def Go_To_Link_V2(step_data):
         elif "firefox" in dependency_browser:
             selenium_driver = webdriver.Firefox(options=options)
 
-        _register_driver(driver_tag, driver=selenium_driver)
+        _register_driver(driver_tag, driver=selenium_driver,
+                         log_capabilities=options.capabilities if "chrome" in dependency_browser else None)
         selenium_driver.set_page_load_timeout(page_load_timeout_sec)
         Shared_Resources.Set_Shared_Variables("selenium_driver", selenium_driver)
 
@@ -1422,28 +1467,37 @@ def Handle_Browser_Alert(step_data):
 
 @logger
 def save_screenshot(driver, path):
-    """
-    Take the screenshot of the whole web page
-    :param driver: selenium driver
-    :param path: where to save the screenshot
-    :return: None
-    """
-    # Ref: https://stackoverflow.com/a/52572919
-    import time
-
+    """Limit a full-page capture to 16 megapixels (about 64 MiB of RGBA)."""
     original_size = driver.get_window_size()
-    required_width = driver.execute_script(
-        "return document.body.parentNode.scrollWidth"
+    width, height, ratio = driver.execute_script(
+        "return [document.documentElement.scrollWidth, document.documentElement.scrollHeight,"
+        " window.devicePixelRatio || 1]"
     )
-    required_height = driver.execute_script(
-        "return document.body.parentNode.scrollHeight"
+    width, height, ratio = max(1, width), max(1, height), max(1, ratio)
+    scale = min(
+        1,
+        16384 / max(width, height) / ratio,
+        (16_000_000 / (width * height)) ** 0.5 / ratio,
     )
-    driver.set_window_size(required_width, required_height)
-    time.sleep(2)
-    # driver.save_screenshot(path)  # has scrollbar
-    driver.find_element("xpath", "//body").screenshot(path)  # avoids scrollbar
-    time.sleep(2)
-    driver.set_window_size(original_size["width"], original_size["height"])
+    if scale < 1:
+        # Avoid resizing a retained window to the size of a long document.
+        if not callable(getattr(driver, "execute_cdp_cmd", None)):
+            raise ValueError("Full-page capture exceeds the safe image size for this browser")
+        CommonUtil.ExecLog(MODULE_NAME, f"Scaling full-page screenshot to {scale:.1%}", 2)
+        image = driver.execute_cdp_cmd("Page.captureScreenshot", {
+            "format": "png", "captureBeyondViewport": True,
+            "clip": {"x": 0, "y": 0, "width": width, "height": height, "scale": scale},
+        })
+        Path(path).write_bytes(base64.b64decode(image["data"]))
+        return
+
+    try:
+        driver.set_window_size(width, height)
+        time.sleep(2)
+        if driver.find_element("xpath", "//body").screenshot(path) is False:
+            raise OSError("Could not write full-page screenshot")
+    finally:
+        driver.set_window_size(original_size["width"], original_size["height"])
 
 
 @logger
@@ -1573,10 +1627,15 @@ def capture_network_log(step_data):
             elif left == "include response body":
                 params["include_body"] = right.strip().lower() == "true"
 
-        # Start/stop handling
-        if params["mode"] == "start":
+        session = _session()
+        detail = session.selenium_details.get(session.current_driver_id, {})
+        logs = detail.get("logs") if detail.get("driver") is selenium_driver else None
+        if params["mode"] == "start" or (params["mode"] == "stop" and not params["variable_name"]):
+            if logs is not None:
+                logs.discard_performance()
             selenium_driver.get_log("performance")
-            CommonUtil.ExecLog(sModuleInfo, "Started collecting network logs...", 1)
+            if params["mode"] == "start":
+                CommonUtil.ExecLog(sModuleInfo, "Started collecting network logs...", 1)
             return "passed"
 
         if params["mode"] == "stop":
@@ -1607,22 +1666,29 @@ def capture_network_log(step_data):
                 "application/x-font-",
             }
 
-            browser_log = selenium_driver.get_log("performance")
+            # The browser may have been reused across hundreds of steps. Replay
+            # archived events incrementally instead of materializing a second list.
+            events = (
+                logs.entries("performance") if logs is not None
+                else nullcontext(selenium_driver.get_log("performance"))
+            )
             api_logs = []
-            requests = {}
-
-            for entry in browser_log:
-                try:
-                    outer = json.loads(entry["message"])
-                    message_data = outer.get("message", {})
-                    method = message_data.get("method")
-                    log_params = message_data.get("params", {})
-                    request_id = log_params.get("requestId")
-
-                    if method == "Network.requestWillBeSent":
-                        requests[request_id] = log_params.get("request", {})
-
-                    elif method == "Network.responseReceived":
+            methods = {}
+            with events as browser_log:
+                for entry in browser_log:
+                    try:
+                        message = json.loads(entry["message"]).get("message", {})
+                        method = message.get("method")
+                        log_params = message.get("params", {})
+                        request_id = log_params.get("requestId")
+                        if method == "Network.requestWillBeSent":
+                            methods[request_id] = log_params.get("request", {}).get("method", "")
+                            continue
+                        if method in ("Network.loadingFailed", "Network.loadingFinished"):
+                            methods.pop(request_id, None)
+                        if method != "Network.responseReceived":
+                            continue
+                        request_method = methods.pop(request_id, "")
                         response = log_params.get("response", {})
                         url = response.get("url", "")
                         mime_type = response.get("mimeType", "")
@@ -1637,8 +1703,6 @@ def capture_network_log(step_data):
                         ):
                             continue
 
-                        request = requests.get(request_id, {})
-
                         # Apply filters
                         if params["filter_domains"]:
                             domain = urlparse(url).netloc
@@ -1646,8 +1710,7 @@ def capture_network_log(step_data):
                                 continue
 
                         if params["method_filter"]:
-                            request_method = request.get("method", "").upper()
-                            if request_method not in params["method_filter"]:
+                            if request_method.upper() not in params["method_filter"]:
                                 continue
 
                         if params["status_filter"]:
@@ -1658,7 +1721,7 @@ def capture_network_log(step_data):
                         log_entry = {
                             "url": url,
                             "status": status,
-                            "method": request.get("method", ""),
+                            "method": request_method,
                             "mimeType": mime_type,
                             "type": log_params.get("type", ""),
                             "timestamp": entry.get("timestamp"),
@@ -1671,24 +1734,27 @@ def capture_network_log(step_data):
                                     "Network.getResponseBody", {"requestId": request_id}
                                 )
                                 log_entry["body"] = body.get("body", "Unavailable")
-                            except:
+                            except Exception:
                                 log_entry["body"] = "Unavailable"
 
                         api_logs.append(log_entry)
 
-                except Exception as e:
-                    err = f"Error processing log entry: {str(e)}"
-                    CommonUtil.ExecLog(sModuleInfo, err, 3)
-                    continue
+                    except Exception as e:
+                        err = f"Error processing log entry: {str(e)}"
+                        CommonUtil.ExecLog(sModuleInfo, err, 3)
+                        continue
 
-            # Save results
-            if params["variable_name"]:
-                Shared_Resources.Set_Shared_Variables(params["variable_name"], api_logs)
-                CommonUtil.ExecLog(
-                    sModuleInfo,
-                    f"Saved {len(api_logs)} network events to '{params['variable_name']}'",
-                    1,
-                )
+            # Avoid duplicating the response bodies in the execution report.
+            status = Shared_Resources.Set_Shared_Variables(
+                params["variable_name"], api_logs, print_variable=not params["include_body"]
+            )
+            if status in failed_tag_list:
+                return "zeuz_failed"
+            CommonUtil.ExecLog(
+                sModuleInfo,
+                f"Saved {len(api_logs)} network events to '{params['variable_name']}'",
+                1,
+            )
             return "passed"
 
     except Exception:
@@ -2697,7 +2763,6 @@ def save_attribute_values_in_list(step_data):
             )
             return "zeuz_failed"
 
-        all_elements = []
         target_index = 0
         target = []
         paired = True
@@ -2754,24 +2819,13 @@ def save_attribute_values_in_list(step_data):
             )
             return "zeuz_failed"
 
-        for each in target:
-            all_elements.append(
-                LocateElement.Get_Element(each[0], Element, return_all_elements=True)
-            )
-
-        variable_value_size = 0
-        for each in all_elements:
-            variable_value_size = max(variable_value_size, len(each))
-
         variable_value = []
-        for i in range(variable_value_size):
-            variable_value.append([])
-
-        i = 0
-        for each in all_elements:
-            search_by_attribute = target[i][1]
-            j = 0
-            for elem in each:
+        for i, spec in enumerate(target):
+            # Only retain the WebElements for the column being extracted.
+            search_by_attribute = spec[1]
+            for j, elem in enumerate(LocateElement.Get_Element(spec[0], Element, return_all_elements=True)):
+                if j == len(variable_value):
+                    variable_value.append([])
                 if search_by_attribute == "text":
                     Attribute_value = elem.text
                 elif search_by_attribute == "tag":
@@ -2806,8 +2860,6 @@ def save_attribute_values_in_list(step_data):
                         2,
                     )
                 variable_value[j].append(Attribute_value)
-                j = j + 1
-            i = i + 1
         if target_index == 1:
             if not variable_value:
                 CommonUtil.ExecLog(
@@ -2818,7 +2870,7 @@ def save_attribute_values_in_list(step_data):
                     3,
                 )
                 return "zeuz_failed"
-            variable_value = list(map(list, zip(*variable_value)))[0]
+            variable_value = [row[0] for row in variable_value]
         elif not paired:
             variable_value = list(map(list, zip(*variable_value)))
 
@@ -2990,13 +3042,11 @@ def save_web_elements_in_list(step_data):
             )
             return "zeuz_failed"
 
-        for each in target:
+        for cnt, spec in enumerate(target):
+            # Filter each result before fetching the next group.
             all_elements.append(
-                LocateElement.Get_Element(each[0], Element, return_all_elements=True)
+                LocateElement.Get_Element(spec[0], Element, return_all_elements=True)
             )
-
-        cnt = 0
-        while cnt < target_index:
             if target[cnt][2]:
                 count, to_del = 0, []
                 for elem in all_elements[cnt]:
@@ -3060,12 +3110,14 @@ def save_web_elements_in_list(step_data):
                     all_elements[cnt], to_del
                 )
 
-            cnt += 1
-
-        if target_index == 1:
-            return Shared_Resources.Set_Shared_Variables(variable_name, all_elements[0])
-        else:
-            return Shared_Resources.Set_Shared_Variables(variable_name, all_elements)
+        # WebElement reprs duplicate long session and element IDs in reports.
+        # Keep the live handles available to callers and only log the count.
+        count = sum(len(group) for group in all_elements)
+        result = all_elements[0] if target_index == 1 else all_elements
+        status = Shared_Resources.Set_Shared_Variables(variable_name, result, print_variable=False)
+        if status == "passed":
+            CommonUtil.ExecLog(sModuleInfo, f"Saved {count} web elements to '{variable_name}'", 1)
+        return status
 
     except Exception:
         return CommonUtil.Exception_Handler(sys.exc_info())
@@ -3513,7 +3565,7 @@ def _close_session(session, requested=""):
     success = True
     for driver_id, detail in closing.items():
         try:
-            browser_processes.close_with_timeout(detail["driver"].quit, "WebDriver quit")
+            _quit_driver(detail)
         except Exception as error:
             CommonUtil.ExecLog(MODULE_NAME, f"Failed to quit driver_id='{driver_id}': {error}", 2)
             success = False

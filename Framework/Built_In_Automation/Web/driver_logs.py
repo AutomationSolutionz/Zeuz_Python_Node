@@ -1,9 +1,11 @@
-"""Keep unread Selenium bridge records available without growing ChromeDriver."""
+"""Keep unread WebDriver records available without growing ChromeDriver."""
 
 import gzip
 import json
 import tempfile
 import threading
+import time
+from contextlib import contextmanager
 
 
 def performance_enabled(capabilities):
@@ -13,8 +15,8 @@ def performance_enabled(capabilities):
     )
 
 
-class BridgeLogs:
-    """One private, compressed temporary file per nonempty queue per bridge.
+class DriverLogs:
+    """One private, compressed temporary file per nonempty queue per driver.
 
     WebDriver reads are destructive. Save drained batches until the raw reader
     asks for them, or a capture boundary explicitly clears performance events.
@@ -23,20 +25,49 @@ class BridgeLogs:
 
     def __init__(self, driver, capabilities):
         self._read = driver.get_log
+        # A stalled WebDriver command must never block timeout cleanup.
+        self._read_lock = threading.Lock()
         self._lock = threading.Lock()
+        self._closed = False
         self._files = {}
         self._pending = {}
+        self._next_read = 0
         self.performance = performance_enabled(capabilities)
         driver.get_log = self.get_log
 
+    def flush(self, write_console, warn, *, force):
+        now = time.monotonic()
+        if not force and now < self._next_read:
+            return
+        self._next_read = now + 2
+        for kind in ("browser", "performance"):
+            if kind == "performance" and not self.performance:
+                continue
+            try:
+                rows = self.drain(kind)
+                if kind == "browser" and rows and write_console is not None:
+                    write_console(rows)
+            except Exception as error:
+                warn(
+                    f"Unable to collect WebDriver {kind} logs: {type(error).__name__}",
+                    2,
+                )
+
     def drain(self, kind):
-        with self._lock:
+        with self._read_lock:
             # A failed disk write must not lose the batch we already removed
             # from WebDriver. Leave subsequent events there until a raw read.
-            if kind in self._pending:
-                return []
+            with self._lock:
+                if self._closed or kind in self._pending:
+                    return []
             rows = self._read(kind)
             if not rows:
+                return []
+            return self._archive(kind, rows)
+
+    def _archive(self, kind, rows):
+        with self._lock:
+            if self._closed:
                 return []
             try:
                 if kind not in self._files:
@@ -58,19 +89,35 @@ class BridgeLogs:
                 raise
             return rows
 
-    def get_log(self, log_type):
-        with self._lock:
-            stream = self._files.get(log_type)
-            if stream is None and log_type not in self._pending:
-                return self._read(log_type)
-            rows = []
+    @contextmanager
+    def entries(self, log_type):
+        """Detach this read's batches so capture can iterate without holding the lock."""
+        with self._read_lock:
+            # If the live read fails, the caller can retry the saved entries.
+            live = self._read(log_type)
+            with self._lock:
+                stream = self._files.pop(log_type, None)
+                pending = self._pending.pop(log_type, ())
+
+        def records():
             if stream is not None:
                 stream.seek(0)
                 with gzip.GzipFile(fileobj=stream, mode="rb") as batches:
-                    rows.extend(json.loads(line) for line in batches)
-            rows.extend(self._pending.get(log_type, ()))
-            rows.extend(self._read(log_type))
-            self._clear(log_type)
+                    for line in batches:
+                        yield json.loads(line)
+            yield from pending
+            yield from live
+
+        try:
+            yield records() if stream is not None or pending else live
+        finally:
+            if stream is not None:
+                stream.close()
+
+    def get_log(self, log_type):
+        with self.entries(log_type) as rows:
+            if not isinstance(rows, list):
+                return list(rows)
             return rows
 
     def _clear(self, kind):
@@ -89,6 +136,7 @@ class BridgeLogs:
         if getattr(driver, "get_log", None) == self.get_log:
             del driver.get_log
         with self._lock:
+            self._closed = True
             for kind in list(self._files):
                 self._clear(kind)
             self._pending.clear()
