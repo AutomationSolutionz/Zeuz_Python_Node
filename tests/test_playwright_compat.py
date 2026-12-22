@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import shutil
 import threading
 import time
@@ -16,6 +17,12 @@ from Framework.Built_In_Automation.Web.Playwright import (
     BuiltInFunctions as playwright_actions,
 )
 from Framework.Built_In_Automation.Sequential_Actions import sequential_actions
+
+
+def _chrome_options():
+    if os.environ.get("CHROME_BIN"):
+        return {"executable_path": os.environ["CHROME_BIN"]}
+    return {"channel": "chrome"}
 
 
 def test_declaration_parity_and_callables():
@@ -802,7 +809,7 @@ def test_tab_wait_rejects_invalid_values(monkeypatch):
 @pytest.mark.parametrize("closed_target", ["active", "popup", "last_page", "context", "browser"])
 def test_go_to_link_recovers_closed_cached_target(page, monkeypatch, closed_target):
     browser_type = page.context.browser.browser_type
-    browser = browser_type.launch(channel="chrome", headless=True)
+    browser = browser_type.launch(**_chrome_options(), headless=True)
     context = browser.new_context()
     context.add_cookies([{
         "name": "login", "value": "retained", "domain": "example.test", "path": "/",
@@ -820,6 +827,10 @@ def test_go_to_link_recovers_closed_cached_target(page, monkeypatch, closed_targ
     }
     other = {"page": object()}
     shared = {"dependency": {"Browser": "Chromium Headless"}}
+    if os.environ.get("CHROME_BIN"):
+        shared["dependency"]["Browser"] = "ChromeHeadless"
+        monkeypatch.setattr("Framework.Built_In_Automation.Web.Selenium.utils.ChromeForTesting", lambda: SimpleNamespace(
+            setup_chrome_for_testing=lambda *_: (os.environ["CHROME_BIN"], None)))
     monkeypatch.setattr(playwright_actions._browser_state, "playwright_details", {
         "portal": state, "other": other,
     })
@@ -1195,7 +1206,7 @@ def test_selenium_launch_rows_apply_browser_policies(page, browser_policy_server
     monkeypatch.setattr(playwright_actions, "_attach_selenium_bridge", lambda *_args: None)
     monkeypatch.setattr(playwright_actions, "_set_active", lambda *_args: None)
     monkeypatch.setattr("Framework.Built_In_Automation.Web.Selenium.utils.ChromeForTesting", lambda: SimpleNamespace(
-        setup_chrome_for_testing=lambda *_args: (None, None)))
+        setup_chrome_for_testing=lambda *_args: (os.environ.get("CHROME_BIN"), None)))
     state = playwright_actions._launch([
         ("capabilities", "shared capability", '{"goog:loggingPrefs": {"performance": "ALL"}}'),
         ("add_argument", "chromium option", json.dumps(arguments)),
@@ -1221,7 +1232,7 @@ def test_selenium_performance_capability_preserves_raw_get_log(page, browser_pol
     if not driver_path:
         pytest.skip("A matching ChromeDriver is required for the compatibility bridge")
     port = playwright_actions._free_local_port()
-    browser = page.context.browser.browser_type.launch(channel="chrome", headless=True, args=[
+    browser = page.context.browser.browser_type.launch(**_chrome_options(), headless=True, args=[
         f"--remote-debugging-port={port}", "--remote-debugging-address=127.0.0.1",
     ])
     state = {}
@@ -1236,7 +1247,13 @@ def test_selenium_performance_capability_preserves_raw_get_log(page, browser_pol
             tab.context, tab, preferences["notifications"])
         playwright_actions._attach_selenium_bridge(state, "chrome", f"127.0.0.1:{port}", driver_path)
         assert state["selenium_bridge"] is not None
+        monkeypatch.setattr(playwright_actions._browser_state, "playwright_details", {"main": state})
         tab.goto(browser_policy_server)
+        tab.evaluate("console.error('bridge-console-message')")
+        playwright_actions.flush_bridge_logs(lambda rows: None, force=True)
+        bridge = state["selenium_bridge"]
+        assert any("bridge-console-message" in r["message"] for r in bridge.get_log("browser"))
+        assert not any("bridge-console-message" in r["message"] for r in bridge.get_log("browser"))
         logs = state["selenium_bridge"].get_log("performance")
         events = [json.loads(entry["message"])["message"] for entry in logs]
         assert any(event["method"] == "Network.responseReceived" for event in events)
@@ -1262,6 +1279,52 @@ def test_selenium_performance_capability_preserves_raw_get_log(page, browser_pol
             ]) == "passed"
         assert drained == ["performance"] * 6
         assert tab.evaluate("navigator.permissions.query({name: 'notifications'}).then(p => p.state)") == "granted"
+    finally:
+        playwright_actions._close_selenium_bridge(state)
+        browser.close()
+
+
+def test_real_reused_bridge_drains_both_queues_between_steps(page, browser_policy_server, monkeypatch):
+    """Measure the native queues, not just the Python wrapper's return values."""
+    driver_path = shutil.which("chromedriver")
+    if not driver_path:
+        pytest.skip("A matching ChromeDriver is required for the compatibility bridge")
+    port = playwright_actions._free_local_port()
+    browser = page.context.browser.browser_type.launch(
+        **_chrome_options(), headless=True, args=[f"--remote-debugging-port={port}"],
+    )
+    state = {"selenium_capabilities": {"goog:loggingPrefs": {"performance": "ALL"}}}
+    monkeypatch.setattr(playwright_actions._browser_state, "playwright_details", {"main": state})
+    reported = []
+    monkeypatch.setattr(sequential_actions.CommonUtil, "ExecLog",
+                        lambda _, msg, level, **kw: reported.append(msg) if level == 6 else None)
+    try:
+        tab = browser.new_page()
+        playwright_actions._attach_selenium_bridge(state, "chrome", f"127.0.0.1:{port}", driver_path)
+        driver = state["selenium_bridge"]
+        assert driver is not None
+        monkeypatch.setattr(sequential_actions.sr, "shared_variables", {
+            "selenium_driver": driver, "zeuz_auto_teardown": False, "zeuz_collect_browser_log": "on",
+        })
+        tab.goto(browser_policy_server)
+        tab.evaluate("document.cookie = 'login=retained'")
+        for step in range(8):
+            tab.evaluate("""async step => {
+                for (let i = 0; i < 100; i++) console.error('case-' + step + '-' + i + ':' + 'x'.repeat(2048));
+                await fetch('/step-' + step).then(r => r.text());
+            }""", step)
+            sequential_actions.write_browser_logs()
+            # Bypass the bridge to detect retention deterministically across platforms.
+            for kind in ("browser", "performance"):
+                assert all(f"case-{step}-" not in row["message"] and f"/step-{step}" not in row["message"]
+                           for row in type(driver).get_log(driver, kind))
+        assert tab.evaluate("document.cookie") == "login=retained"
+        console = [r["message"] for r in driver.get_log("browser") if "case-" in r["message"]]
+        assert len(console) == 800
+        assert console == [msg for msg in reported if "case-" in msg]
+        events = [json.loads(row["message"])["message"] for row in driver.get_log("performance")]
+        urls = [e["params"]["request"]["url"] for e in events if e["method"] == "Network.requestWillBeSent"]
+        assert all(urls.count(f"{browser_policy_server}/step-{step}") == 1 for step in range(8))
     finally:
         playwright_actions._close_selenium_bridge(state)
         browser.close()
@@ -2078,15 +2141,17 @@ def test_selenium_bridge_attach_publish_and_close(monkeypatch, browser_name, log
 
 @pytest.fixture(scope="module")
 def page():
-    if not shutil.which("google-chrome"):
+    if not os.environ.get("CHROME_BIN") and not shutil.which("google-chrome"):
         pytest.skip("System Chrome is unavailable")
     from playwright.sync_api import sync_playwright
 
     manager = sync_playwright().start()
     try:
-        browser = manager.chromium.launch(channel="chrome", headless=True)
+        browser = manager.chromium.launch(**_chrome_options(), headless=True)
     except Exception as error:
         manager.stop()
+        if os.environ.get("CHROME_BIN"):
+            raise
         pytest.skip(f"System Chrome cannot launch: {error}")
     page = browser.new_page()
     page.set_content("""

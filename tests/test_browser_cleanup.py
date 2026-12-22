@@ -637,6 +637,8 @@ def test_real_parallel_browser_survives_failed_sibling(
             state = pw._launch([])
             state["page"].set_content(f"<title>{title}</title>")
             driver = state["selenium_bridge"]
+            state["page"].evaluate("text => console.error(text)", title)
+            actions.write_browser_logs()
         owned[index] = processes.track_driver(driver)
         barrier.wait(timeout=15)
         assert (
@@ -645,6 +647,10 @@ def test_real_parallel_browser_survives_failed_sibling(
             is main.shared.Get_Shared_Variables("selenium_driver")
         )
         assert driver.title == title
+        if backend == "playwright":
+            records = driver.get_log("browser")
+            assert any(title in row["message"] for row in records)
+            assert all(f"worker-{1-index}" not in row["message"] for row in records)
         if index == 0:
             raise RuntimeError("failed journey")
         assert first_cleaned.wait(15)
@@ -678,9 +684,11 @@ def test_real_retained_login_and_targeted_timeout(deployment, chrome, monkeypatc
         for name in ("a", "b"):
             state = pw._launch([("driver id", "optional parameter", name)])
             saved[name] = state
+            state["page"].evaluate("name => console.error('retained-' + name)", name)
             state["context"].add_cookies(
                 [{"name": "login", "value": name, "url": "https://example.test/"}]
             )
+        actions.write_browser_logs()
         owned.update(processes.snapshot())
         return "passed"
 
@@ -698,6 +706,9 @@ def test_real_retained_login_and_targeted_timeout(deployment, chrome, monkeypatc
         active = pw._launch([("driver id", "optional parameter", "a")])
         assert not saved["b"]["browser"].is_connected()
         assert active is saved["a"]
+        logs = active["selenium_bridge"].get_log("browser")
+        assert any("retained-a" in row["message"] for row in logs)
+        assert all("retained-b" not in row["message"] for row in logs)
         return active["context"].cookies()[0]["value"]
 
     for action in (first, check, hang, survivor):

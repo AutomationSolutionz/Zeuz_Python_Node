@@ -23,6 +23,7 @@ from Framework.Built_In_Automation.Sequential_Actions.action_declarations.playwr
 )
 from Framework.Utilities import CommonUtil, ConfigModule, browser_processes
 from Framework.Utilities.CommonUtil import failed_tag_list
+from .driver_logs import BridgeLogs, performance_enabled
 
 
 MODULE_NAME = inspect.getmodulename(__file__)
@@ -311,13 +312,43 @@ def _attach_selenium_bridge(state, browser_name, debugger_address, driver_path=N
     else:
         state["selenium_bridge"] = driver
         browser_processes.track_driver(driver)
+        if callable(getattr(driver, "get_log", None)):
+            state["bridge_logs"] = BridgeLogs(driver, state.get("selenium_capabilities", {}))
         _log("Attached Selenium compatibility bridge to Playwright browser", 1)
 
 
 def _close_selenium_bridge(state):
     driver = state.pop("selenium_bridge", None)
-    if driver is not None:
-        browser_processes.close_with_timeout(driver.quit, "WebDriver quit")
+    logs = state.pop("bridge_logs", None)
+    try:
+        if driver is not None:
+            browser_processes.close_with_timeout(driver.quit, "WebDriver quit")
+    finally:
+        if logs is not None:
+            logs.close(driver)
+
+
+def flush_bridge_logs(write_console, *, force=False):
+    """Poll the active bridge during loops and every retained bridge at step end."""
+    now = time.monotonic()
+    for driver_id, state in _browser_state.playwright_details.items():
+        logs = state.get("bridge_logs")
+        if logs is None:
+            continue
+        if not force and (
+            driver_id != _browser_state.current_driver_id or now < state.get("next_log_read", 0)
+        ):
+            continue
+        state["next_log_read"] = now + 2
+        for kind in ("browser", "performance"):
+            if kind == "performance" and not logs.performance:
+                continue
+            try:
+                rows = logs.drain(kind)
+                if kind == "browser" and rows and write_console is not None:
+                    write_console(rows)
+            except Exception as error:
+                _log(f"Unable to collect WebDriver {kind} logs: {type(error).__name__}", 2)
 
 
 def _parse(value):
@@ -2090,13 +2121,11 @@ def capture_network_log(data_set):
     state = _state()
     command = _action(data_set).strip().lower()
     capabilities = state.get("selenium_capabilities", {})
-    performance_logging = any(
-        capabilities.get(name, {}).get("performance", "OFF") != "OFF"
-        for name in ("goog:loggingPrefs", "ms:loggingPrefs")
-    )
-    if state.get("selenium_bridge") is not None and performance_logging:
+    if state.get("selenium_bridge") is not None and performance_enabled(capabilities):
         try:
             # Selenium's capture action drains this buffer at both boundaries.
+            if "bridge_logs" in state:
+                state["bridge_logs"].discard_performance()
             state["selenium_bridge"].get_log("performance")
         except Exception as error:
             _log(f"Could not clear WebDriver performance logs: {error}", 2)

@@ -102,10 +102,21 @@ individually and ignored. This includes the pictured
 `profile.default_content_setting_values.redirects` preference. Ordinary browser
 redirects continue normally. Chromium preferences and WebDriver logging preferences
 are reported as unsupported on Firefox/WebKit. Raw WebDriver logging requires a
-working Selenium compatibility bridge. The existing `capture network log` action
-uses its Playwright implementation and drains an enabled WebDriver performance
-buffer at start/stop, matching Selenium's capture boundaries. Raw logging outside
-those captures retains WebDriver's buffer until `get_log(...)` reads it.
+working Selenium compatibility bridge.
+
+ZeuZ drains the bridge's browser console queue and any enabled performance queue
+at step boundaries, including failed steps. During long loops it also checks the
+active bridge after actions, at most once every two seconds. This works with
+`zeuz_auto_teardown=False` and keeps the same browser and login. Set
+`zeuz_collect_browser_log=False` to suppress console output in the test report.
+
+Each bridge keeps unread entries in private, compressed temporary files. Raw
+`get_log("browser")` and `get_log("performance")` calls return the saved and live
+entries in order, then release the corresponding file. The Playwright
+`capture network log` action clears the performance queue at start and stop as
+before. Closing the bridge releases all remaining files. Allow temporary disk
+space for unread logs. Read large queues regularly if you use raw WebDriver
+logging, since each call returns a list of entries in memory.
 
 Extension sideloading on branded Chrome/Edge is logged and ignored. The installer
 exposes bundled Firefox and WebKit. Branded Chrome and Edge continue through their

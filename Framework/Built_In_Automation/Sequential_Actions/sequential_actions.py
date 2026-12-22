@@ -474,19 +474,52 @@ def load_sa_modules(
     return "passed"
 
 
+def _console_enabled():
+    value = sr.Get_Shared_Variables("zeuz_collect_browser_log", log=False)
+    return str(value).strip().lower() not in ("false", "no", "off", "disable")
+
+
+def _write_console(rows):
+    for row in rows:
+        CommonUtil.ExecLog(
+            "write_browser_logs : " + MODULE_NAME, row["message"], 6,
+            print_Execlog=CommonUtil.show_browser_log,
+        )
+
+
 @vtimed_func("SA.write_browser_logs")
-def write_browser_logs():
-    sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
+def write_browser_logs(_data_set=(), *, step_end=True):
     try:
-        if str(sr.Get_Shared_Variables("zeuz_collect_browser_log")).strip().lower() in ("false", "no", "off", "disable"):
+        pw = sys.modules.get("Framework.Built_In_Automation.Web.Playwright.BuiltInFunctions")
+        enabled = _console_enabled()
+        if pw is not None:
+            pw.flush_bridge_logs(_write_console if enabled else None, force=step_end)
+        if not step_end or not enabled:
             return
-        if sr.Test_Shared_Variables("selenium_driver"):
-            driver = sr.Get_Shared_Variables("selenium_driver")
-            for browser_log in driver.get_log("browser"):
-                CommonUtil.ExecLog(sModuleInfo, browser_log["message"], 6,print_Execlog=CommonUtil.show_browser_log)
-    except Exception as e:
-        print("Browser Log Exception: {}".format(e))
-        pass
+        driver = sr.Get_Shared_Variables("selenium_driver", log=False)
+        # Reading the bridge again would consume the raw reader's saved records.
+        if pw is not None and any(
+            state.get("selenium_bridge") is driver for state in pw._browser_state.playwright_details.values()
+        ):
+            return
+        if callable(getattr(driver, "get_log", None)):
+            _write_console(driver.get_log("browser"))
+    except Exception as error:
+        CommonUtil.ExecLog(MODULE_NAME, f"Unable to collect browser logs: {type(error).__name__}", 2)
+
+
+write_browser_logs._zeuz_thread_affine = True
+
+
+def _flush_step_logs():
+    # Never replace a failed action's exception with an error scheduling logging.
+    try:
+        driver = sr.Get_Shared_Variables("selenium_driver", log=False)
+        if ((_action_worker is not None and _action_worker.owns_playwright)
+                or callable(getattr(driver, "get_log", None))):
+            _run_action_with_timeout(write_browser_logs, [])
+    except Exception as error:
+        CommonUtil.ExecLog(MODULE_NAME, f"Unable to flush browser logs: {type(error).__name__}", 2)
 
 
 deprecateLog = True
@@ -1381,10 +1414,11 @@ def Sequential_Actions(
     # sr.Set_Shared_Variables("test_action_info", test_action_info, protected=True, print_variable=False)
     sr.test_action_info = test_action_info
 
-    result, skip_for_loop = Run_Sequential_Actions([], debug_actions)
-    # empty list means run all, instead of step data we want to send the dataset no's of the step data to run
-    # write_browser_logs()
-    return result
+    try:
+        result, _ = Run_Sequential_Actions([], debug_actions)
+        return result
+    finally:
+        _flush_step_logs()
 
 
 def Run_Sequential_Actions(
@@ -2762,9 +2796,13 @@ def Action_Handler(_data_set, action_row, _bypass_bug=True):
         if use_playwright_worker:
             def run_playwright_action(rows):
                 CommonUtil.TakeScreenShot(function, pre_action=True)
-                value = run_function(rows)
-                CommonUtil.TakeScreenShot(function)
-                return value
+                try:
+                    value = run_function(rows)
+                    CommonUtil.TakeScreenShot(function)
+                    return value
+                finally:
+                    # Long loops may go minutes without a step boundary.
+                    write_browser_logs(step_end=False)
             run_playwright_action._zeuz_thread_affine = True
             with vtimed(f"SA.run_action [{module}.{function}]"):
                 result = _run_action_with_timeout(run_playwright_action, data_set)

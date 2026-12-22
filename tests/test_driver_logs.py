@@ -1,0 +1,253 @@
+"""Regression coverage for the two independent ChromeDriver log queues."""
+
+from types import SimpleNamespace
+
+import pytest
+
+from Framework.Built_In_Automation.Sequential_Actions import (
+    sequential_actions as actions,
+)
+from Framework.Built_In_Automation.Web.Playwright import BuiltInFunctions as pw
+from Framework.Built_In_Automation.Web.Playwright import driver_logs
+
+
+class Driver:
+    def __init__(self):
+        self.queues = {}
+        self.reads = []
+
+    def emit(self, kind, message):
+        self.queues.setdefault(kind, []).append({"message": message, "timestamp": 123})
+
+    def get_log(self, log_type):
+        self.reads.append(log_type)
+        return self.queues.pop(log_type, [])
+
+    def quit(self):
+        pass
+
+
+def test_console_file_and_raw_bridge_reader_both_receive_the_message(
+    monkeypatch, tmp_path
+):
+    state = bridge()
+    driver = state["selenium_bridge"]
+    monkeypatch.setattr(pw._browser_state, "playwright_details", {"main": state})
+    monkeypatch.setattr(actions.sr, "shared_variables", {"selenium_driver": driver})
+    monkeypatch.setattr(actions.CommonUtil, "show_browser_log", False)
+    monkeypatch.setattr(actions.CommonUtil, "previous_log_line", "")
+    monkeypatch.setattr(
+        actions.CommonUtil, "temp_config", lambda: tmp_path / "test.conf"
+    )
+    monkeypatch.setattr(
+        actions.ConfigModule,
+        "get_config_value",
+        lambda section, key, *args: str(tmp_path) if key == "log_folder" else "False",
+    )
+    try:
+        driver.emit("browser", "console entry")
+        driver.emit("performance", "network event")
+        actions.write_browser_logs()
+        actions.write_browser_logs()
+        contents = (tmp_path / "BrowserLog.log").read_text()
+        assert contents.count("console entry") == 1
+        assert "network event" not in contents
+        assert driver.get_log("browser")[0]["message"] == "console entry"
+    finally:
+        pw._close_selenium_bridge(state)
+
+
+def bridge(key="goog:loggingPrefs", level="ALL"):
+    driver = Driver()
+    caps = {key: {"performance": level}} if level else {}
+    return {
+        "selenium_bridge": driver,
+        "selenium_capabilities": caps,
+        "bridge_logs": driver_logs.BridgeLogs(driver, caps),
+        "context": SimpleNamespace(pages=[]),
+        "network": [],
+        "capturing_network": False,
+    }
+
+
+@pytest.fixture
+def session(monkeypatch):
+    state = bridge()
+    monkeypatch.setattr(pw._browser_state, "playwright_details", {"a": state})
+    monkeypatch.setattr(pw._browser_state, "current_driver_id", "a")
+    monkeypatch.setattr(
+        actions.sr,
+        "shared_variables",
+        {
+            "selenium_driver": state["selenium_bridge"],
+            "zeuz_auto_teardown": False,
+        },
+    )
+    output = []
+    monkeypatch.setattr(
+        actions.CommonUtil,
+        "ExecLog",
+        lambda module, msg, level, **kw: output.append((msg, level, kw)),
+    )
+    yield state, output
+    pw._close_selenium_bridge(state)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_console_reporting_does_not_consume_raw_reader_or_performance(session, enabled):
+    state, output = session
+    driver = state["selenium_bridge"]
+    actions.sr.shared_variables["zeuz_collect_browser_log"] = enabled
+    for label in ("first", "second"):
+        driver.emit("browser", label)
+        driver.emit("performance", label + "-network")
+        actions.write_browser_logs()
+        assert not driver.queues
+    driver.emit("browser", "latest")
+    assert [r["message"] for r in driver.get_log(log_type="browser")] == [
+        "first",
+        "second",
+        "latest",
+    ]
+    assert driver.get_log("browser") == []
+    assert [r["message"] for r in driver.get_log("performance")] == [
+        "first-network",
+        "second-network",
+    ]
+    assert driver.get_log("performance") == []
+    assert [msg for msg, level, _ in output if level == 6] == (
+        ["first", "second"] if enabled else []
+    )
+    assert all(
+        kw["print_Execlog"] == actions.CommonUtil.show_browser_log
+        for _, level, kw in output
+        if level == 6
+    )
+    assert not state["bridge_logs"]._files
+
+
+@pytest.mark.parametrize("level", [None, "OFF", "ALL"])
+def test_background_edge_queue_and_throttling_are_per_session(session, level):
+    first, _ = session
+    other = bridge("ms:loggingPrefs", level)
+    pw._browser_state.playwright_details["other"] = other
+    try:
+        for state, label in [(first, "a"), (other, "b")]:
+            state["selenium_bridge"].emit("performance", label)
+        pw.flush_bridge_logs(lambda _: None)
+        pw.flush_bridge_logs(lambda _: None)
+        driver = other["selenium_bridge"]
+        assert not driver.reads
+        assert first["selenium_bridge"].reads == ["browser", "performance"]
+        actions.write_browser_logs()
+        assert driver.reads == (
+            ["browser", "performance"] if level == "ALL" else ["browser"]
+        )
+        assert first["selenium_bridge"].get_log("performance")[0]["message"] == "a"
+        assert driver.get_log("performance")[0]["message"] == "b"
+    finally:
+        pw._close_selenium_bridge(other)
+
+
+def test_capture_discards_only_performance_without_loading_history(
+    session, monkeypatch
+):
+    state, _ = session
+    driver = state["selenium_bridge"]
+    for command in ("start", "stop"):
+        driver.emit("browser", command)
+        driver.emit("performance", "old")
+        actions.write_browser_logs()
+        stream = state["bridge_logs"]._files["performance"]
+        driver.emit("performance", "waiting")
+        with monkeypatch.context() as m:
+            m.setattr(
+                driver_logs.json,
+                "loads",
+                lambda *_: pytest.fail("reloaded discarded logs"),
+            )
+            assert (
+                pw.capture_network_log([("capture network log", "action", command)])
+                == "passed"
+            )
+        assert stream.closed
+        assert driver.get_log("performance") == []
+    assert [r["message"] for r in driver.get_log("browser")] == ["start", "stop"]
+
+
+def test_storage_failure_preserves_batch_and_falls_back_to_raw_driver(
+    session, monkeypatch
+):
+    state, output = session
+    driver = state["selenium_bridge"]
+    driver.emit("performance", "private event")
+
+    def no_space():
+        raise OSError("no space")
+
+    monkeypatch.setattr(driver_logs.tempfile, "TemporaryFile", no_space)
+    actions.write_browser_logs()
+    driver.emit("performance", "new event")
+    actions.write_browser_logs()
+    assert driver.reads.count("performance") == 1
+    assert [r["message"] for r in driver.get_log("performance")] == [
+        "private event",
+        "new event",
+    ]
+    assert any("OSError" in msg for msg, _, _ in output)
+    assert "private event" not in str(output)
+
+
+def test_close_releases_unread_files_even_when_quit_fails(session):
+    state, _ = session
+    driver = state["selenium_bridge"]
+    driver.emit("browser", "unread")
+    driver.emit("performance", "unread")
+    actions.write_browser_logs()
+    files = list(state["bridge_logs"]._files.values())
+
+    def fail():
+        raise RuntimeError("quit failed")
+
+    driver.quit = fail
+    with pytest.raises(RuntimeError):
+        pw._close_selenium_bridge(state)
+    assert len(files) == 2 and all(f.closed for f in files)
+
+
+@pytest.mark.parametrize("fail", [True, False])
+def test_step_finally_restores_selenium_console_collection(monkeypatch, fail):
+    driver = Driver()
+    driver.emit("browser", "warning")
+    output = []
+    monkeypatch.setattr(actions.sr, "shared_variables", {"selenium_driver": driver})
+    monkeypatch.setattr(
+        actions.CommonUtil,
+        "ExecLog",
+        lambda module, msg, level, **kw: output.append((msg, level)),
+    )
+    monkeypatch.setattr(actions.common, "unmask_step_data", lambda rows: rows)
+    monkeypatch.setattr(
+        actions.common, "adjust_element_parameters", lambda rows, _: rows
+    )
+    monkeypatch.setattr(actions.common, "verify_step_data", lambda rows: "passed")
+    monkeypatch.setattr(actions.sr, "Set_Shared_Variables", lambda *args, **kw: None)
+    monkeypatch.setattr(actions.sr, "test_action_info", [], raising=False)
+    monkeypatch.setattr(actions, "_run_action_with_timeout", lambda fn, args: fn(args))
+
+    def run(*args):
+        if fail:
+            raise ValueError("failed action")
+        return "passed", []
+
+    monkeypatch.setattr(actions, "Run_Sequential_Actions", run)
+    if fail:
+        with pytest.raises(ValueError, match="failed action"):
+            actions.Sequential_Actions([], [])
+    else:
+        assert actions.Sequential_Actions([], []) == "passed"
+    assert ("warning", 6) in output
+    assert driver.reads == ["browser"]
+    actions.sr.shared_variables["zeuz_collect_browser_log"] = "off"
+    actions.write_browser_logs()
+    assert driver.reads == ["browser"]
