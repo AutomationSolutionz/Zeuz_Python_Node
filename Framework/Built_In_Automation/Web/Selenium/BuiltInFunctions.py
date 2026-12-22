@@ -16,6 +16,8 @@ Description: Sequential Actions for controlling Web Browsers - All main Web Brow
 import platform
 import sys, os, time, inspect, shutil, subprocess, json, re
 import socket
+import threading
+from types import SimpleNamespace
 import requests
 import psutil
 import pyperclip
@@ -57,7 +59,7 @@ import selenium
 from bs4 import BeautifulSoup
 import xml.etree.ElementTree as ET
 
-from Framework.Utilities import CommonUtil, ConfigModule, x11_utils
+from Framework.Utilities import CommonUtil, ConfigModule, x11_utils, browser_processes
 from Framework.Built_In_Automation.Shared_Resources import (
     BuiltInFunctionSharedResources as Shared_Resources,
 )
@@ -81,6 +83,8 @@ MODULE_NAME = inspect.getmodulename(__file__)
 
 
 def _publish_active_browser():
+    current_driver_id = _session().current_driver_id
+    selenium_driver = _active_driver()
     Shared_Resources.Set_Shared_Variables("common_driver", selenium_driver)
     Shared_Resources.Set_Shared_Variables("selenium_driver", selenium_driver)
     Shared_Resources.Set_Shared_Variables("zeuz_active_browser_backend", "selenium")
@@ -226,9 +230,32 @@ else:
     raise ValueError("No dependency set - Cannot run")
 
 
+# Normal steps share a session across the driver and action worker threads.
+# Parallel journeys can use identical logical IDs without replacing each other.
+_parallel = threading.local()
+_parallel_sessions = {}
+_session_lock = threading.RLock()
+
+
+def _session():
+    if not browser_processes.parallel():
+        return sys.modules[__name__]
+    if not hasattr(_parallel, "session"):
+        _parallel.session = SimpleNamespace(selenium_driver=None, current_driver_id=None, selenium_details={})
+    return _parallel.session
+
+
+def _active_driver():
+    session = _session()
+    detail = session.selenium_details.get(session.current_driver_id, {})
+    if detail.get("driver") is session.selenium_driver:
+        browser_processes.using_browser(detail.get("process"))
+    return session.selenium_driver
+
+
 @logger
 def get_driver():
-    return selenium_driver
+    return _active_driver()
 
 
 @logger
@@ -453,9 +480,6 @@ def start_appium_server():
 @logger
 def Open_Electron_App(data_set):
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
-    global selenium_details
-    global current_driver_id
 
     try:
         desktop_app_path = ""
@@ -465,7 +489,7 @@ def Open_Electron_App(data_set):
             left = left.replace(" ", "").replace("_", "").replace("-", "").lower()
             if "windows" in left and platform.system() == "Windows":
                 desktop_app_path = right.strip()
-            elif "mac" in left and platform.system() == "Darwin":
+            elif ("mac" in left or left == "darwin") and platform.system() == "Darwin":
                 desktop_app_path = right.strip()
             elif "linux" in left and platform.system() == "Linux":
                 desktop_app_path = right.strip()
@@ -495,7 +519,7 @@ def Open_Electron_App(data_set):
 
         try:
             from selenium.webdriver.chrome.options import Options
-            from selenium.webdriver.chrome.service import Service
+            from Framework.Utilities.browser_processes import ChromeService as Service
 
             opts = Options()
             opts.binary_location = desktop_app_path
@@ -516,6 +540,7 @@ def Open_Electron_App(data_set):
 
             service = Service(driver_bin_path)
             selenium_driver = webdriver.Chrome(options=opts, service=service)
+            _register_driver(driver_id, electron_port, driver=selenium_driver)
             selenium_driver.implicitly_wait(0.5)
             CommonUtil.ExecLog(sModuleInfo, "Started Electron App", 1)
             Shared_Resources.Set_Shared_Variables("selenium_driver", selenium_driver)
@@ -524,14 +549,6 @@ def Open_Electron_App(data_set):
         except Exception:
             return CommonUtil.Exception_Handler(sys.exc_info())
 
-        previous = selenium_details.get(driver_id, {}).get("driver")
-        selenium_details[driver_id] = {"driver": selenium_driver, "remote-debugging-port": electron_port}
-        if previous is not None and previous is not selenium_driver:
-            try:
-                previous.quit()
-            except Exception:
-                CommonUtil.ExecLog(sModuleInfo, "Unable to close previous Electron driver", 2)
-        current_driver_id = driver_id
         _publish_active_browser()
         return "passed"
     except:
@@ -545,15 +562,21 @@ def _stop_vdisplay():
         return
     pid = vdisplay.proc.pid if vdisplay.proc is not None else None
     try:
-        vdisplay.stop()
-    finally:
-        vdisplay = None
+        browser_processes.close_with_timeout(vdisplay.stop, "Xvfb stop")
         if pid is not None:
             x11_utils.forget_xvfb(pid)
+    finally:
+        vdisplay = None
 
 
 @logger
 def use_xvfb_or_headless(callback):
+    with _session_lock:
+        browser_processes.check_launch()
+        return _ensure_display(callback)
+
+
+def _ensure_display(callback):
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
     if platform.system() == "Linux":
         global vdisplay
@@ -569,6 +592,7 @@ def use_xvfb_or_headless(callback):
         try:
             vdisplay = Xvfb(width=1920, height=1080, colordepth=16)
             vdisplay.start()
+            browser_processes.track(vdisplay.proc, shared=True)
             x11_utils.remember_xvfb(vdisplay.proc.pid, vdisplay.new_display)
         except:
             CommonUtil.ExecLog(
@@ -722,11 +746,37 @@ def generate_options(browser: str, browser_options: BrowserOptions):
     return options
 
 
+def _register_driver(driver_id, debug_port=None, *, driver=None):
+    session = _session()
+    if driver is None:
+        driver = session.selenium_driver
+    try:
+        root = browser_processes.track_driver(driver)
+        with _session_lock:
+            browser_processes.check_launch()
+            previous = session.selenium_details.get(driver_id, {}).get("driver")
+            session.selenium_details[driver_id] = {
+                "driver": driver, "remote-debugging-port": debug_port, "process": root
+            }
+            session.selenium_driver = driver
+            session.current_driver_id = driver_id
+            if session is not sys.modules[__name__]:
+                _parallel_sessions[id(session)] = session
+    except Exception:
+        browser_processes.close_with_timeout(driver.quit, "Discard late WebDriver")
+        raise
+    browser_processes.using_browser(root)
+    if previous is not None and previous is not driver:
+        try:
+            browser_processes.close_with_timeout(previous.quit, "WebDriver quit")
+        except Exception as error:
+            CommonUtil.ExecLog(MODULE_NAME, f"Unable to close previous driver '{driver_id}': {error}", 2)
+
+
 @logger
-def Open_Browser(browser, browser_options: BrowserOptions):
+def Open_Browser(browser, browser_options: BrowserOptions, driver_id="default", debug_port=None):
     """Launch browser from options and service object"""
     try:
-        global selenium_driver
         sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
         browser = browser.lower().strip()
         if browser == "ios":
@@ -749,12 +799,14 @@ def Open_Browser(browser, browser_options: BrowserOptions):
             selenium_driver = appiumdriver.Remote(
                 "http://localhost:%d" % appium_port, options=capabilities_options
             )
+            _register_driver(driver_id, debug_port, driver=selenium_driver)
             return "passed"
 
         options = generate_options(browser, browser_options)
+        browser_processes.check_launch()
 
         if browser in ("android", "chrome", "chromeheadless"):
-            from selenium.webdriver.chrome.service import Service
+            from Framework.Utilities.browser_processes import ChromeService as Service
 
             chrome_bin = browser_options["chrome"].get("binary_location", None)
             driver_bin = browser_options["chrome"].get("driver_path", None)
@@ -822,6 +874,7 @@ def Open_Browser(browser, browser_options: BrowserOptions):
             )
             return "zeuz_failed"
 
+        _register_driver(driver_id, debug_port, driver=selenium_driver)
         CommonUtil.ExecLog(sModuleInfo, f"Started {browser} browser", 1)
         Shared_Resources.Set_Shared_Variables("selenium_driver", selenium_driver)
         CommonUtil.set_screenshot_vars(Shared_Resources.Shared_Variable_Export())
@@ -833,14 +886,12 @@ def Open_Browser(browser, browser_options: BrowserOptions):
 
 @logger
 def Go_To_Link_V2(step_data):
+    selenium_details = _session().selenium_details
     from selenium.webdriver.chrome.options import Options
 
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
 
     global dependency
-    global selenium_driver
-    global selenium_details
-    global current_driver_id
 
     url = None
     driver_tag = "default"
@@ -896,14 +947,14 @@ def Go_To_Link_V2(step_data):
             options.add_argument("--headless")
             CommonUtil.ExecLog(sModuleInfo, "Added headless argument", 1)
 
+        browser_processes.check_launch()
         if "chrome" in dependency_browser:
-            selenium_driver = webdriver.Chrome(options=options)
+            selenium_driver = webdriver.Chrome(options=options, service=browser_processes.ChromeService())
         elif "firefox" in dependency_browser:
             selenium_driver = webdriver.Firefox(options=options)
 
+        _register_driver(driver_tag, driver=selenium_driver)
         selenium_driver.set_page_load_timeout(page_load_timeout_sec)
-        selenium_details[driver_tag] = dict()
-        selenium_details[driver_tag]["driver"] = selenium_driver
         Shared_Resources.Set_Shared_Variables("selenium_driver", selenium_driver)
 
         # Handle headless mode window maximize
@@ -913,7 +964,9 @@ def Go_To_Link_V2(step_data):
         ):
             selenium_driver.set_window_size(default_x, default_y)
 
-    current_driver_id = driver_tag
+    _session().current_driver_id = driver_tag
+    _session().selenium_driver = selenium_driver
+    browser_processes.using_browser(selenium_details[driver_tag].get("process"))
     if url:
         selenium_driver.get(url)
 
@@ -982,6 +1035,8 @@ def parse_and_verify_datatype(left: str, right: str, chrome_version=None):
 
 @logger
 def Go_To_Link(dataset: Dataset) -> ReturnType:
+    selenium_details = _session().selenium_details
+    current_driver_id = _session().current_driver_id
     try:
         sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
         window_size_X = None
@@ -1038,9 +1093,6 @@ def Go_To_Link(dataset: Dataset) -> ReturnType:
         }
         # Open browser and create driver if user has not already done so
         global dependency
-        global selenium_driver
-        global selenium_details
-        global current_driver_id
         if Shared_Resources.Test_Shared_Variables("dependency"):
             dependency = Shared_Resources.Get_Shared_Variables("dependency")
         else:
@@ -1183,8 +1235,9 @@ def Go_To_Link(dataset: Dataset) -> ReturnType:
                 sModuleInfo, "Browser not previously opened, doing so now", 1
             )
 
-            if Open_Browser(dependency["Browser"], browser_options) == "zeuz_failed":
+            if Open_Browser(dependency["Browser"], browser_options, driver_id, debug_port) == "zeuz_failed":
                 return "zeuz_failed"
+            selenium_driver = _active_driver()
 
             if ConfigModule.get_config_value(
                 "RunDefinition", "window_size_x"
@@ -1205,14 +1258,11 @@ def Go_To_Link(dataset: Dataset) -> ReturnType:
             else:
                 selenium_driver.set_window_size(window_size_X, window_size_Y)
 
-            selenium_details[driver_id] = {
-                "driver": Shared_Resources.Get_Shared_Variables("selenium_driver"),
-                "remote-debugging-port": debug_port
-            }
         else:
             selenium_driver = selenium_details[driver_id]["driver"]
             Shared_Resources.Set_Shared_Variables("selenium_driver", selenium_driver)
-        current_driver_id = driver_id
+        _session().current_driver_id = driver_id
+        _session().selenium_driver = selenium_driver
         _publish_active_browser()
     except Exception:
         ErrorMessage = "failed to open browser"
@@ -1258,7 +1308,10 @@ def Go_To_Link(dataset: Dataset) -> ReturnType:
             # If the browser is closed but selenium instance is on, relaunch selenium_driver
             if Shared_Resources.Test_Shared_Variables("dependency"):
                 dependency = Shared_Resources.Get_Shared_Variables("dependency")
-            result = Open_Browser(dependency["Browser"], browser_options)
+            result = Open_Browser(dependency["Browser"], browser_options, driver_id, debug_port)
+            if result == "passed":
+                selenium_driver = _active_driver()
+                _publish_active_browser()
         else:
             result = "zeuz_failed"
 
@@ -1297,6 +1350,7 @@ def Handle_Browser_Alert(step_data):
     handle alert   selenium action     accept, pass, yes, ok (any of these would work)
     handle alert   selenium action     reject, fail, no, cancel (any of these would work)
     """
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
 
     wait = 5.0
@@ -1394,6 +1448,7 @@ def save_screenshot(driver, path):
 
 @logger
 def take_screenshot_selenium(data_set):
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
 
     try:
@@ -1427,11 +1482,11 @@ def take_screenshot_selenium(data_set):
 
 
 def Change_Attribute_Value(step_data):
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
     try:
         change_value = ""
         attribute_name = ""
-        global selenium_driver
         Element = LocateElement.Get_Element(step_data, selenium_driver)
         if Element == "zeuz_failed":
             CommonUtil.ExecLog(
@@ -1477,8 +1532,8 @@ def capture_network_log(step_data):
     include response body       input parameter         false
     capture network log         selenium action 	    stop
     """
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
 
     try:
         # Helper function to parse status code
@@ -1644,13 +1699,13 @@ def capture_network_log(step_data):
 # Method to enter texts in a text box; step data passed on by the user
 @logger
 def Enter_Text_In_Text_Box(step_data):
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
     try:
         delay = 0
         text_value = ""
         use_js = False
         clear = True
-        global selenium_driver
         Element = LocateElement.Get_Element(step_data, selenium_driver)
         if Element == "zeuz_failed":
             CommonUtil.ExecLog(
@@ -1734,12 +1789,12 @@ def Enter_Text_In_Text_Box(step_data):
 @logger
 def Keystroke_For_Element(data_set):
     """Send a key stroke or string to an element or wherever the cursor is located"""
+    selenium_driver = _active_driver()
     # Keystroke Keys: Any key. Eg: Tab, Escape, etc
     # Keystroke Chars: Any string. Eg: The quick brown...
     # If no element parameter is provided, it will enter the keystroke wherever the cursor is located
 
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
     # Parse the data set
     try:
         stype = ""  # keys/chars
@@ -1990,6 +2045,7 @@ def execute_javascript(data_set):
         "passed" if the given script execution is successful.
         "zeuz_failed" otherwise.
     """
+    selenium_driver = _active_driver()
 
     try:
         Element = False
@@ -2030,6 +2086,7 @@ def execute_javascript(data_set):
 def handle_clickability_and_click(
     dataset, Element: selenium.webdriver.remote.webelement.WebElement
 ):
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
     wait_clickable = Shared_Resources.Get_Shared_Variables("element_wait")
     # for left, mid, right in dataset:
@@ -2090,8 +2147,8 @@ def handle_clickability_and_click(
 @logger
 def Click_Element(data_set, retry=0):
     """Click using element or location"""
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
     use_js = False  # Use js to click on element?
     try:
         location = ""
@@ -2177,8 +2234,8 @@ def Click_Element(data_set, retry=0):
 @logger
 def Click_and_Download(data_set):
     """Click and download attachments from web and save it to specific destinations"""
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
 
     if selenium_driver.capabilities["browserName"].strip().lower() not in (
         "chrome",
@@ -2432,8 +2489,8 @@ def Click_and_Download(data_set):
 # Method to right click on element; step data passed on by the user
 @logger
 def Right_Click_Element(step_data):
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
     try:
         Element = LocateElement.Get_Element(step_data, selenium_driver)
         if Element != "zeuz_failed":
@@ -2461,8 +2518,8 @@ def Right_Click_Element(step_data):
 # Method to double click on element; step data passed on by the user
 @logger
 def Double_Click_Element(step_data):
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
     try:
         Element = LocateElement.Get_Element(step_data, selenium_driver)
         if Element != "zeuz_failed":
@@ -2490,8 +2547,8 @@ def Double_Click_Element(step_data):
 # Method to hover over element; step data passed on by the user
 @logger
 def Hover_Over_Element(step_data):
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
     try:
         Element = LocateElement.Get_Element(step_data, selenium_driver)
         if Element != "zeuz_failed":
@@ -2518,8 +2575,8 @@ def Hover_Over_Element(step_data):
 
 @logger
 def get_element_info(dataset):
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
     try:
         variable_name = None
         new_ds = []
@@ -2555,8 +2612,8 @@ def get_element_info(dataset):
 
 @logger
 def Save_Attribute(step_data):
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
     try:
         variable_name = None
         new_ds = []
@@ -2628,8 +2685,8 @@ def save_attribute_values_in_list(step_data):
     save attribute values in list    selenium action        list_name
 
     """
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
     try:
         # this is the parent object.  If the user wants to search the entire page, they can
         # provide tag = html
@@ -2773,8 +2830,8 @@ def save_attribute_values_in_list(step_data):
 
 @logger
 def Extract_Table_Data(step_data):
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
     try:
         Element = LocateElement.Get_Element(step_data, selenium_driver)
         if Element == "zeuz_failed":
@@ -2839,8 +2896,8 @@ def Extract_Table_Data(step_data):
 
 @logger
 def save_web_elements_in_list(step_data):
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
     try:
         has_element = False
         all_elements = []
@@ -3017,8 +3074,8 @@ def save_web_elements_in_list(step_data):
 # Validating text from an element given information regarding the expected text
 @logger
 def Validate_Text(step_data):
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
     try:
         Element = LocateElement.Get_Element(step_data, selenium_driver)
         ignore_case = False
@@ -3131,8 +3188,8 @@ def generate_scroll_offset(direction: str, pixel: int) -> str:
 # Method to scroll down a page
 @logger
 def Scroll(step_data):
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
     try:
         Element = None
         get_element = False
@@ -3167,6 +3224,7 @@ def Scroll(step_data):
 # Method to scroll to view an element
 @logger
 def scroll_to_element(step_data):
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
     retur_ntop_left_script = """
         var Top = window.pageYOffset || document.documentElement.scrollTop;
@@ -3293,6 +3351,7 @@ window.scrollTo(window.pageXOffset,0); return [pre_x, pre_y, window.pageXOffset,
 # Method to scroll to view an element
 @logger
 def scroll_to_top(step_data):
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
     try:
         pre_x, pre_y, x, y = selenium_driver.execute_script(scroll_to_top_code)
@@ -3310,8 +3369,8 @@ def scroll_to_top(step_data):
 # Method to return pass or fail for the step outcome
 @logger
 def Navigate(step_data):
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
     try:
         if 1 < len(step_data) >= 2:
             CommonUtil.ExecLog(sModuleInfo, "Please provide only single row of data", 3)
@@ -3341,8 +3400,8 @@ def Navigate(step_data):
 
 @logger
 def Select_Deselect(step_data):
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
     try:
         Element = LocateElement.Get_Element(step_data, selenium_driver)
         if Element == "zeuz_failed":
@@ -3409,96 +3468,74 @@ def Select_Deselect(step_data):
         return CommonUtil.Exception_Handler(sys.exc_info())
 
 
+def close_all_sessions():
+    # Called only at a node-wide cleanup boundary. Deferred display shutdown
+    # prevents one parallel journey from stopping Xvfb under its siblings.
+    with _session_lock:
+        sessions = list(_parallel_sessions.values())
+    success = True
+    for session in sessions:
+        if _close_session(session) != "passed":
+            success = False
+    if _close_session(sys.modules[__name__]) != "passed":
+        success = False
+    return "passed" if success else "zeuz_failed"
+
+
 @logger
-def Tear_Down_Selenium(step_data=[]):
-    sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
-    global selenium_details
-    global current_driver_id
-    try:
-        driver_id = ""
-        for left, mid, right in step_data:
-            left = left.replace(" ", "").replace("_", "").replace("-", "").lower()
-            if left == "driverid":
-                driver_id = right.strip()
+def Tear_Down_Selenium(step_data=()):
+    requested = ""
+    for left, _, right in step_data:
+        if left.replace(" ", "").replace("_", "").replace("-", "").lower() == "driverid":
+            requested = right.strip()
+    return _close_session(_session(), requested)
 
-        if not driver_id:
-            CommonUtil.Join_Thread_and_Return_Result(
-                "screenshot"
-            )  # Let the capturing screenshot end in thread
-            for driver in selenium_details:
-                try:
-                    selenium_details[driver]["driver"].quit()
-                    CommonUtil.ExecLog(
-                        sModuleInfo, "Teared down driver_id='%s'" % driver, 1
-                    )
-                except:
-                    errMsg = (
-                        "Unable to tear down driver_id='%s'. may already been killed"
-                        % driver
-                    )
-                    CommonUtil.ExecLog(sModuleInfo, errMsg, 2)
-                    CommonUtil.Exception_Handler(sys.exc_info(), None, errMsg)
-            Shared_Resources.Remove_From_Shared_Variables("selenium_driver")
-            selenium_details = {}
-            selenium_driver = None
 
-        elif driver_id not in selenium_details:
-            CommonUtil.ExecLog(
-                sModuleInfo,
-                "Driver_id='%s' not found. So could not tear down" % driver_id,
-                2,
-            )
+def _close_session(session, requested=""):
+    normal = session is sys.modules[__name__]
+    if normal and not requested:
+        try:
+            CommonUtil.Join_Thread_and_Return_Result("screenshot")
+        except Exception as error:
+            CommonUtil.ExecLog(MODULE_NAME, f"Could not finish screenshot: {error}", 2)
 
+    with _session_lock:
+        details = session.selenium_details
+        if requested and requested not in details:
+            CommonUtil.ExecLog(MODULE_NAME, f"Driver_id='{requested}' not found", 2)
+            return "passed"
+        closing = {key: details.pop(key) for key in ([requested] if requested else list(details))}
+        session.current_driver_id = next(iter(details), None)
+        session.selenium_driver = details[session.current_driver_id]["driver"] if details else None
+        if not details:
+            _parallel_sessions.pop(id(session), None)
+
+    success = True
+    for driver_id, detail in closing.items():
+        try:
+            browser_processes.close_with_timeout(detail["driver"].quit, "WebDriver quit")
+        except Exception as error:
+            CommonUtil.ExecLog(MODULE_NAME, f"Failed to quit driver_id='{driver_id}': {error}", 2)
+            success = False
+
+    if session is _session():
+        if details:
+            Shared_Resources.Set_Shared_Variables("selenium_driver", session.selenium_driver)
         else:
-            try:
-                selenium_details[driver_id]["driver"].quit()
-                CommonUtil.ExecLog(
-                    sModuleInfo, "Teared down driver_id='%s'" % driver_id, 1
-                )
-            except:
-                CommonUtil.ExecLog(
-                    sModuleInfo,
-                    "Unable to tear down driver_id='%s'. may already been killed"
-                    % driver_id,
-                    2,
-                )
-            del selenium_details[driver_id]
-            if selenium_details:
-                for driver in selenium_details:
-                    selenium_driver = selenium_details[driver]["driver"]
-                    Shared_Resources.Set_Shared_Variables(
-                        "selenium_driver", selenium_driver
-                    )
-                    CommonUtil.ExecLog(
-                        sModuleInfo,
-                        "Current driver is set to driver_id='%s'" % driver,
-                        1,
-                    )
-                    current_driver_id = driver
-                    break
-            else:
-                Shared_Resources.Remove_From_Shared_Variables("selenium_driver")
-                selenium_driver = None
-                current_driver_id = driver_id
-
-        if not selenium_details:  # other browsers may still be using the shared display
+            Shared_Resources.Remove_From_Shared_Variables("selenium_driver")
+    if normal and not details and not _parallel_sessions:
+        try:
             _stop_vdisplay()
-
-        return "passed"
-    except Exception:
-        errMsg = "Unable to tear down selenium browsers. may already be killed"
-        # return CommonUtil.Exception_Handler(sys.exc_info(), None, errMsg)
-        CommonUtil.ExecLog(sModuleInfo, errMsg, 2)
-        return "passed"
+        except Exception as error:
+            CommonUtil.ExecLog(MODULE_NAME, f"Failed to stop Xvfb: {error}", 2)
+            success = False
+    return "passed" if success else "zeuz_failed"
 
 
 @logger
 def Switch_Browser(step_data):
+    selenium_details = _session().selenium_details
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
-    global selenium_details
-    global current_driver_id
     try:
         driver_id = ""
         for left, mid, right in step_data:
@@ -3519,7 +3556,8 @@ def Switch_Browser(step_data):
         else:
             selenium_driver = selenium_details[driver_id]["driver"]
             Shared_Resources.Set_Shared_Variables("selenium_driver", selenium_driver)
-            current_driver_id = driver_id
+            _session().current_driver_id = driver_id
+            _session().selenium_driver = selenium_driver
             _publish_active_browser()
             CommonUtil.ExecLog(
                 sModuleInfo, "Current driver is set to driver_id='%s'" % driver_id, 1
@@ -3543,6 +3581,7 @@ def Get_Current_URL(step_data):
     :param data_set: Action data set
     :return: string: "Current url saved in a variable named '%s'" or "zeuz_failed" depending on the outcome
     """
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
     try:
         var_name = ""
@@ -3566,8 +3605,8 @@ def Get_Current_URL(step_data):
 # Method to open a new tab
 @logger
 def open_new_tab(step_data):
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
     try:
         time.sleep(2)
         CommonUtil.ExecLog(sModuleInfo, "Opening New Tab in Browser", 1)
@@ -3616,6 +3655,9 @@ def _switch_tab_debug_port_from_driver(driver):
 
 
 def _switch_tab_resolve_driver_details():
+    selenium_details = _session().selenium_details
+    current_driver_id = _session().current_driver_id
+    selenium_driver = _active_driver()
     driver_id = current_driver_id
     if driver_id in selenium_details:
         return selenium_details[driver_id]
@@ -3637,6 +3679,7 @@ def _switch_tab_resolve_driver_details():
 
 
 def _switch_tab_get_debug_port():
+    selenium_driver = _active_driver()
     driver_details = _switch_tab_resolve_driver_details()
     debug_port = driver_details.get("remote-debugging-port")
     if debug_port:
@@ -3686,9 +3729,9 @@ def switch_window_or_tab(step_data):
     playwright                  option	            false
     switch window/tab           selenium action 	switch window or frame
     """
+    selenium_driver = _active_driver()
 
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
 
     try:
         window_title_condition = False
@@ -4191,10 +4234,8 @@ def close_tab(step_data):
     # Closes current active tab
     #Close tab with out title or index provided is not supported with Playwright. Will fall back to selenium. 
     """
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
-    global selenium_details
-    global current_driver_id
     try:
         close_tabs = []
         playwright_enabled = False
@@ -4628,8 +4669,8 @@ def close_tab(step_data):
 
 @logger
 def switch_iframe(step_data):
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
     try:
         default_aliases = ("default content", "default", "main")
         frame_targets = []
@@ -4826,8 +4867,8 @@ def upload_file(step_data):
     upload file                  selenium action      %|log.rtf|%
 
     """
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
     try:
         file_name = ""
         for each in step_data:
@@ -4894,8 +4935,8 @@ def get_offsets(location: str, Element: WebElement) -> tuple[int]:
 
 @logger
 def drag_and_drop(dataset):
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
     from time import sleep
 
     try:
@@ -5003,7 +5044,6 @@ def drag_and_drop(dataset):
 @logger
 def playwright(dataset):
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
     try:
         from playwright.sync_api import sync_playwright
 
@@ -5035,9 +5075,9 @@ def playwright(dataset):
 @logger
 def check_uncheck_all(data_set):
     """Check or uncheck all elements of a common attribute"""
+    selenium_driver = _active_driver()
 
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
 
     use_js = False
     target = []
@@ -5176,9 +5216,9 @@ def check_uncheck_all(data_set):
 @logger
 def check_uncheck(data_set):
     """Check or uncheck all elements of a common attribute"""
+    selenium_driver = _active_driver()
 
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
 
     use_js = False
     command = "check"
@@ -5278,9 +5318,9 @@ def insert(string, str_to_insert, index):
 @logger
 def multiple_check_uncheck(data_set):
     """Check or uncheck multiple web elements"""
+    selenium_driver = _active_driver()
 
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
 
     use_js = False
     inside = False
@@ -5440,9 +5480,9 @@ def slider_bar(data_set):
     """Set certain value to a slider bar
     you must provide a number between 0 - 100
     """
+    selenium_driver = _active_driver()
 
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
     try:
         value = ""
 
@@ -5480,13 +5520,13 @@ def slider_bar(data_set):
 @logger
 def resize_window(step_data):
     """Action to resize window size"""
+    selenium_driver = _active_driver()
     """
     width          element parameter   50%
     height         element parameter   70%
     resize window  selenium action     resize window
     """
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
     try:
         window_size = selenium_driver.get_window_size()
         CommonUtil.ExecLog(sModuleInfo, f"Current window size is {window_size}", 1)
@@ -5520,9 +5560,9 @@ def resize_window(step_data):
 @logger
 def if_element_exists(data_set):
     """if an element found, save a value to a variable"""
+    selenium_driver = _active_driver()
 
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
     try:
         variable_name = ""
         value = ""
@@ -5562,8 +5602,8 @@ def copy_image_into_browser(data_set):
     image variable              input parameter         %| image_var |%
     copy image into browser     selenium action 	    copy image into browser
     """
+    selenium_driver = _active_driver()
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
 
     try:
         image_data = None

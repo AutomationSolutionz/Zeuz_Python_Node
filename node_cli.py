@@ -646,6 +646,8 @@ async def RunProcess(node_id, log_dir=None):
                 )
             except Exception as e:
                 failure = f"{type(e).__name__}: {e}"
+                if not isinstance(e, MainDriverApi.BrowserCleanupError):
+                    await asyncio.to_thread(MainDriverApi.finish_browser_run)
                 raise
             finally:
                 if node_watchdog.end_test_case(failure):
@@ -669,6 +671,7 @@ async def RunProcess(node_id, log_dir=None):
             if not node_json:
                 return False
 
+            await asyncio.to_thread(MainDriverApi.finish_browser_run)
             print("[deploy] Run complete.")
             notify_complete("Run completed")
             asyncio.create_task(install_handler.run())
@@ -679,6 +682,7 @@ async def RunProcess(node_id, log_dir=None):
             if not node_json:
                 return
 
+            await asyncio.to_thread(MainDriverApi.finish_browser_run)
             print("[deploy] Run cancelled.")
             notify_complete("Run cancelled")
             CommonUtil.run_cancelled = True

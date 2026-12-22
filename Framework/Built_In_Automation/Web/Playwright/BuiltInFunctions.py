@@ -21,7 +21,7 @@ from Framework.Built_In_Automation.Shared_Resources import (
 from Framework.Built_In_Automation.Sequential_Actions.action_declarations.playwright import (
     declarations,
 )
-from Framework.Utilities import CommonUtil, ConfigModule
+from Framework.Utilities import CommonUtil, ConfigModule, browser_processes
 from Framework.Utilities.CommonUtil import failed_tag_list
 
 
@@ -171,7 +171,9 @@ def _state():
         raise RuntimeError(
             "No active Playwright browser. Run 'open browser' or 'go to link' first."
         )
-    return _browser_state.playwright_details[_browser_state.current_driver_id]
+    state = _browser_state.playwright_details[_browser_state.current_driver_id]
+    browser_processes.using_browser(state.get("process"))
+    return state
 
 
 def get_driver():
@@ -201,6 +203,7 @@ def _element(data_set, all_elements=False, root=None):
 def _set_active(driver_id):
     _browser_state.current_driver_id = driver_id
     state = _browser_state.playwright_details[driver_id]
+    browser_processes.using_browser(state.get("process"))
     bridge = state.get("selenium_bridge")
     if bridge is not None:
         session = state["context"].new_cdp_session(state["page"])
@@ -222,12 +225,15 @@ def _set_active(driver_id):
 
 
 def _publish_selenium_bridge(driver):
-    from Framework.Built_In_Automation.Web.Selenium import BuiltInFunctions as selenium
-
-    selenium.selenium_driver = driver
     if driver is None:
+        # Importing Selenium requires a dependency that may already be gone.
+        selenium = sys.modules.get("Framework.Built_In_Automation.Web.Selenium.BuiltInFunctions")
+        if selenium is not None:
+            selenium._session().selenium_driver = None
         sr.Remove_From_Shared_Variables("selenium_driver")
     else:
+        from Framework.Built_In_Automation.Web.Selenium import BuiltInFunctions as selenium
+        selenium._session().selenium_driver = driver
         sr.Set_Shared_Variables("selenium_driver", driver)
 
 
@@ -291,29 +297,27 @@ def _attach_selenium_bridge(state, browser_name, debugger_address, driver_path=N
             service = None
         else:
             from selenium.webdriver.chrome.options import Options
-            from selenium.webdriver.chrome.service import Service
 
             driver_class = webdriver.Chrome
-            service = Service(executable_path=driver_path) if driver_path else None
+            service = browser_processes.ChromeService(executable_path=driver_path)
         options = Options()
         options.debugger_address = debugger_address
         for name, value in state.get("selenium_capabilities", {}).items():
             options.set_capability(name, value)
         driver = driver_class(options=options, service=service)
-        state["selenium_bridge"] = driver
-        _log("Attached Selenium compatibility bridge to Playwright browser", 1)
     except Exception as error:
         state["selenium_bridge"] = None
         _log(f"Could not attach Selenium compatibility bridge: {error}", 2)
+    else:
+        state["selenium_bridge"] = driver
+        browser_processes.track_driver(driver)
+        _log("Attached Selenium compatibility bridge to Playwright browser", 1)
 
 
 def _close_selenium_bridge(state):
     driver = state.pop("selenium_bridge", None)
     if driver is not None:
-        try:
-            driver.quit()
-        except Exception:
-            _log("Unable to close Selenium compatibility bridge", 2)
+        browser_processes.close_with_timeout(driver.quit, "WebDriver quit")
 
 
 def _parse(value):
@@ -375,7 +379,8 @@ def _wire_page(state, page, activate=True):
         return
     wired_pages.add(id(page))
     page.on("dialog", lambda dialog: _on_dialog(state, dialog))
-    page.on("download", lambda download: state["downloads"].append(download))
+    page_id = id(page)
+    page.on("close", lambda *_: wired_pages.discard(page_id))
     if state["capturing_network"]:
         _capture_network_page(state, page)
     if not state.get("page_listener"):
@@ -459,6 +464,7 @@ def _set_chromium_notifications(context, page, value):
 def _launch(data_set):
     from playwright.sync_api import Error, sync_playwright
 
+    browser_processes.check_launch()
     rows = _rows(data_set)
     for left, _middle, right in rows:
         if _key(left) in ("waittimetoappearelement", "waitforelement"):
@@ -472,6 +478,7 @@ def _launch(data_set):
     driver_id = _driver_id(data_set, "default")
     if driver_id in _browser_state.playwright_details:
         state = _browser_state.playwright_details[driver_id]
+        browser_processes.using_browser(state.get("process"))
         page = state["page"]
         try:
             # A live request also processes close events queued while Python or
@@ -493,8 +500,6 @@ def _launch(data_set):
             return state
 
     capabilities, preferences = _selenium_launch_settings(rows, browser_name)
-    if _browser_state._playwright is None:
-        _browser_state._playwright = sync_playwright().start()
 
     headless = "headless" in browser_name
     launch = {"headless": headless}
@@ -502,7 +507,6 @@ def _launch(data_set):
     wait_until = "load"
     debugger = None
     chrome_version = None
-    chrome_driver_path = None
     firefox_prefs = {}
     arguments = []
 
@@ -590,7 +594,6 @@ def _launch(data_set):
         "page": None,
         "frame": None,
         "backend": "playwright",
-        "downloads": [],
         "dialog": None,
         "network": [],
         "capturing_network": False,
@@ -599,13 +602,44 @@ def _launch(data_set):
         "selenium_capabilities": capabilities,
     }
 
+    if _browser_state._playwright is None:
+        _browser_state._playwright = sync_playwright().start()
+
+    # Keep partial launches reachable even if context/page setup fails.
+    _browser_state.playwright_details[driver_id] = state
+    try:
+        # Only the local transport owns subprocesses, never an external CDP host.
+        impl = getattr(_browser_state._playwright, "_impl_obj", None)
+        process = impl._connection._transport._proc if impl is not None else None
+        transport = browser_processes.track(process)
+        before = browser_processes.direct_children(transport)
+        _open_session(state, browser_name, debugger, context_options, launch,
+                      chrome_version, preferences, selenium_cdp_address)
+        browser_processes.track(process, include_children=True)
+        # The sync transport serializes launches. Never guess a timeout target
+        # when the launch produced multiple children or attached over CDP.
+        created = browser_processes.direct_children(transport) - before
+        if not debugger and len(created) == 1:
+            state["process"] = created.pop()
+        browser_processes.check_launch()
+        _set_active(driver_id)
+        return state
+    except BaseException:
+        Tear_Down_Selenium([("driver id", "optional parameter", driver_id)])
+        raise
+
+
+def _open_session(state, browser_name, debugger, context_options, launch,
+                  chrome_version, preferences, selenium_cdp_address):
+    chrome_driver_path = None
     if debugger:
         if not any(name in browser_name for name in ("chrome", "edge", "chromium")):
             raise RuntimeError(
                 "CDP debugger attachment is only supported for Chromium browsers"
             )
         endpoint = debugger if "://" in debugger else "http://" + debugger
-        browser = _browser_state._playwright.chromium.connect_over_cdp(endpoint)
+        browser = state["browser"] = _browser_state._playwright.chromium.connect_over_cdp(endpoint)
+        state["borrowed_context"] = bool(browser.contexts)
         context = (
             browser.contexts[0]
             if browser.contexts
@@ -646,30 +680,23 @@ def _launch(data_set):
                     launch["channel"] = "chrome"
             else:
                 launch["channel"] = "chrome"
-        browser = browser_type.launch(**launch)
+        browser_processes.check_launch()
+        browser = state["browser"] = browser_type.launch(**launch)
         context = browser.new_context(
             **{key: value for key, value in context_options.items() if key != "timeout"}
         )
         if "timeout" in context_options:
             context.set_default_navigation_timeout(context_options["timeout"])
 
-    state["browser"], state["context"] = browser, context
+    state["context"] = context
     page = context.pages[-1] if context.pages else context.new_page()
     if "notifications" in preferences:
-        try:
-            state["notification_session"] = _set_chromium_notifications(
-                context, page, preferences["notifications"])
-        except Exception:
-            if not debugger:
-                browser.close()
-            raise
+        state["notification_session"] = _set_chromium_notifications(
+            context, page, preferences["notifications"])
     _wire_page(state, page)
     _attach_selenium_bridge(
         state, browser_name, selenium_cdp_address, chrome_driver_path
     )
-    _browser_state.playwright_details[driver_id] = state
-    _set_active(driver_id)
-    return state
 
 
 def Go_To_Link(data_set):
@@ -710,43 +737,75 @@ def Open_Electron_App(data_set):
     return selenium.Open_Electron_App(data_set)
 
 
+def _close_session(state):
+    # A failed listener, bridge or context must never skip browser.close().
+    operations = [
+        ("network capture", lambda: _stop_network_capture(state)),
+        ("Selenium bridge", lambda: _close_selenium_bridge(state)),
+    ]
+    if state.get("context") is not None and not state.get("borrowed_context"):
+        operations.append(("context", lambda: state["context"].close()))
+    if state.get("browser") is not None:
+        operations.append(("browser", lambda: state["browser"].close()))
+    success = True
+    for name, close in operations:
+        try:
+            close()
+        except Exception as error:
+            # A timeout can disconnect the browser before context.close().
+            # Still call browser.close() and stop the transport below.
+            if name == "context":
+                try:
+                    if not state["browser"].is_connected():
+                        continue
+                except Exception:
+                    pass
+            _log(f"Failed to close Playwright {name}: {error}", 2)
+            success = False
+    return success
+
+
 def Tear_Down_Selenium(data_set=()):
-    try:
-        requested = (
-            _driver_id(data_set)
-            if any(_key(left) in ("driverid", "drivertag") for left, _, _ in _rows(data_set))
-            else None
-        )
-        ids = [requested] if requested else list(_browser_state.playwright_details)
-        for driver_id in ids:
-            state = _browser_state.playwright_details.pop(driver_id, None)
-            if not state:
-                continue
+    return _teardown(data_set, publish=True)
+
+
+def _teardown(data_set=(), *, publish):
+    requested = (
+        _driver_id(data_set)
+        if any(_key(left) in ("driverid", "drivertag") for left, _, _ in _rows(data_set))
+        else None
+    )
+    details = _browser_state.playwright_details
+    ids = [requested] if requested else list(details)
+    success = True
+    for driver_id in ids:
+        state = details.pop(driver_id, None)
+        if state is not None and not _close_session(state):
+            success = False
+
+    if not details:
+        manager, _browser_state._playwright = _browser_state._playwright, None
+        _browser_state.current_driver_id = _browser_state.playwright_page = None
+        if manager is not None:
             try:
-                _stop_network_capture(state)
-                _close_selenium_bridge(state)
-                state["context"].close()
-            finally:
-                state["browser"].close()
+                manager.stop()
+            except Exception as error:
+                _log(f"Failed to stop Playwright: {error}", 2)
+                success = False
+
+    if publish and ids:
         owners = sr.Get_Shared_Variables("zeuz_browser_backends", log=False)
         owners = owners if isinstance(owners, dict) else {}
         for driver_id in ids:
             if owners.get(driver_id) == "playwright":
                 owners.pop(driver_id, None)
         sr.Set_Shared_Variables("zeuz_browser_backends", owners)
-        if _browser_state.playwright_details:
-            _set_active(next(iter(_browser_state.playwright_details)))
+        if details:
+            _set_active(next(iter(details)))
         else:
-            if _browser_state._playwright is not None:
-                _browser_state._playwright.stop()
-            _browser_state._playwright = None
-            _browser_state.current_driver_id = _browser_state.playwright_page = None
             sr.Remove_From_Shared_Variables("playwright_page")
             _publish_selenium_bridge(None)
-        return "passed"
-    except Exception:
-        _log("Unable to tear down Playwright browsers", 2)
-        return "passed"
+    return "passed" if success else "zeuz_failed"
 
 
 def Switch_Browser(data_set):

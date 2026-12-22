@@ -49,7 +49,7 @@ from Framework.Built_In_Automation.Shared_Resources import BuiltInFunctionShared
 from Framework.Utilities import ConfigModule
 from Framework.Utilities.verbose_log import vtimed, vtimed_func, vlog
 from Framework.Built_In_Automation.Shared_Resources import LocateElement
-from Framework.Utilities import CommonUtil, node_health, node_watchdog, x11_utils
+from Framework.Utilities import CommonUtil, node_health, node_watchdog, x11_utils, browser_processes
 from Framework.Utilities.CommonUtil import (
     passed_tag_list,
     failed_tag_list,
@@ -105,147 +105,189 @@ _action_worker = None
 _action_worker_local = threading.local()
 
 
+class _ActionDeadlineExceeded(TimeoutError):
+    """Only raised by the worker when its caller's deadline expires."""
+
+    def __init__(self, action):
+        super().__init__("Worker deadline exceeded")
+        self.target = action.target
+
+
 class _ActionTimeoutWorker:
     """A single long-lived daemon thread that runs one action at a time."""
 
-    def __init__(self):
+    def __init__(self, journey=None):
         self._in_q = queue.Queue()
-        self._out_q = queue.Queue()
-        self._job_id = 0
-        self._state_lock = threading.Lock()
+        self._state_lock = threading.Condition()
         self._running_job = None
-        self._timed_out_jobs = set()
+        self.owns_playwright = False
+        self.journey = journey
+        self._cancelled = False
         self.thread = threading.Thread(
             target=self._loop, name="zeuz_action_worker", daemon=True
         )
         self.thread.start()
 
     def _loop(self):
-        # Mark this thread so re-entrant (nested) action calls run inline
-        # instead of submitting back to the worker and deadlocking on it.
         _action_worker_local.in_worker = True
         while True:
             item = self._in_q.get()
-            if item is None:  # retired: exit once the late action has finished
+            if item is None:
                 return
-            job_id, func, args = item
+            job, func, args, result = item
             with self._state_lock:
-                self._running_job = job_id
+                self._running_job = job
+                if self._cancelled:
+                    job.cancelled.set()
             try:
-                self._out_q.put((job_id, "ok", func(*args)))
-            except BaseException:  # propagate any error to the calling thread
-                self._out_q.put((job_id, "err", sys.exc_info()))
+                with browser_processes.action_scope(job, self.journey):
+                    result.set_result(func(*args))
+            except BaseException as error:
+                result.set_exception(error)
             finally:
+                pw = sys.modules.get("Framework.Built_In_Automation.Web.Playwright.BuiltInFunctions")
+                state = getattr(pw, "_browser_state", None)
+                self.owns_playwright = state is not None and state._playwright is not None
+                del item, func, args, result
                 with self._state_lock:
                     self._running_job = None
-                    self._timed_out_jobs.discard(job_id)
+                    self._state_lock.notify_all()
 
-    def is_stuck(self):
-        """True while the worker is still running an action that timed out."""
+    def cancel(self):
         with self._state_lock:
-            return self._running_job is not None and self._running_job in self._timed_out_jobs
+            self._cancelled = True
+            if self._running_job is not None:
+                self._running_job.cancelled.set()
+
+    def is_stuck(self, grace=0):
+        with self._state_lock:
+            return self._cancelled or not self._state_lock.wait_for(
+                lambda: self._running_job is None or not self._running_job.cancelled.is_set(),
+                timeout=grace,
+            )
 
     def retire(self):
-        """Let the thread exit as soon as its current action returns."""
         self._in_q.put(None)
 
     def run(self, func, args, timeout):
-        """Run func(*args), waiting at most `timeout` seconds.
-
-        Raises TimeoutError if the worker does not finish in time. Re-raises any
-        exception thrown by func on the calling thread (so existing exception
-        handling is preserved).
-        """
-        self._job_id += 1
-        job_id = self._job_id
-        self._in_q.put((job_id, func, args))
-        deadline = None if timeout is None else time.monotonic() + timeout
-        while True:
-            try:
-                wait = None if deadline is None else max(0, deadline - time.monotonic())
-                completed_id, kind, payload = self._out_q.get(timeout=wait)
-            except queue.Empty:
-                with self._state_lock:
-                    self._timed_out_jobs.add(job_id)
-                raise TimeoutError()
-            if completed_id == job_id:
-                break
-        if kind == "err":
-            _exc_type, exc_value, exc_tb = payload
-            raise exc_value.with_traceback(exc_tb)
-        return payload
+        # Each call receives its own result, even when a late action and
+        # cleanup have different waiting threads. Only wait() sets a deadline.
+        result = concurrent.futures.Future()
+        job = browser_processes.Action()
+        self._in_q.put((job, func, args, result))
+        done, _ = concurrent.futures.wait([result], timeout=timeout)
+        if not done:
+            job.cancelled.set()
+            raise _ActionDeadlineExceeded(job)
+        return result.result()
 
 
-def _force_kill_hung_browser_sessions():
-    """Best-effort kill of any live Selenium chromedriver/browser process trees.
-
-    Called after an action_timeout abort, since Tear_Down_Selenium is never
-    reached for the timed-out action and driver.quit() itself can hang on the
-    same unresponsive chromedriver. Must never raise or block -- this runs
-    from inside a TimeoutError handler.
-    """
+def _force_kill_hung_browser_sessions(target):
+    """Interrupt only the browser actually accessed by the expired action."""
     try:
-        import psutil
-    except Exception:
-        return
+        browser_processes.interrupt_browser(target)
+    except Exception as error:
+        CommonUtil.ExecLog(MODULE_NAME, f"Browser recovery failed: {error}", 3)
 
-    drivers = []
+
+def close_playwright_sessions(timeout=15):
+    """Submit even behind a late action. Only its owner can close sync objects."""
+    pw = sys.modules.get("Framework.Built_In_Automation.Web.Playwright.BuiltInFunctions")
+    if pw is None:
+        return True
+    worker = _action_worker
+    if worker is None or threading.current_thread() is worker.thread:
+        return pw.Tear_Down_Selenium() == "passed"
     try:
-        from Framework.Built_In_Automation.Web import utils as web_utils
-        for session in web_utils.get_browser_sessions().values():
-            if isinstance(session, dict) and session.get("selenium_driver") is not None:
-                drivers.append(session["selenium_driver"])
-    except Exception:
-        pass
+        return worker.run(pw.Tear_Down_Selenium, (), timeout) == "passed"
+    except _ActionDeadlineExceeded:
+        node_health.track_timed_out_worker(worker)
+        CommonUtil.ExecLog(MODULE_NAME, "Timed out waiting for Playwright shutdown", 3)
+        return False
 
+
+_JOURNEY_CLOSE_TIMEOUT = 15
+
+
+def _close_journey():
+    # Run on the journey's own thread to preserve Playwright sync affinity.
+    pw = sys.modules.get("Framework.Built_In_Automation.Web.Playwright.BuiltInFunctions")
+    se = sys.modules.get("Framework.Built_In_Automation.Web.Selenium.BuiltInFunctions")
+    success = True
     try:
-        from Framework.Built_In_Automation.Web.Selenium import BuiltInFunctions
-        for detail in BuiltInFunctions.selenium_details.values():
-            if isinstance(detail, dict) and detail.get("driver") is not None:
-                drivers.append(detail["driver"])
-    except Exception:
-        pass
+        if pw is not None:
+            success = pw._teardown(publish=False) == "passed"
+    finally:
+        if se is not None and se._session().selenium_details:
+            success = se.Tear_Down_Selenium() == "passed" and success
+    return success
 
-    seen_pids = set()
-    for driver in drivers:
+
+class _PerformanceBatch:
+    """Prevent queued journeys from starting after their handler has exited."""
+
+    def __init__(self):
+        self.failed_cleanup = threading.Event()
+        self._lock = threading.Lock()
+        self._active = set()
+        self._ended = False
+
+    def __call__(self, indices):
+        with self._lock:
+            if self._ended:
+                return "zeuz_failed", []
+            worker = _ActionTimeoutWorker(journey=set())
+            self._active.add(worker)
         try:
-            pid = driver.service.process.pid
-        except Exception:
-            continue
-        if pid is None or pid in seen_pids:
-            continue
-        seen_pids.add(pid)
-        _kill_process_tree(pid)
+            return _run_performance_journey(indices, worker, self.failed_cleanup)
+        finally:
+            with self._lock:
+                self._active.discard(worker)
+
+    def end(self):
+        with self._lock:
+            self._ended = True
+            for worker in self._active:
+                # A time-based handler can time out while journeys are in flight.
+                worker.cancel()
+                node_health.track_timed_out_worker(worker)
+                self.failed_cleanup.set()
+            if self.failed_cleanup.is_set():
+                browser_processes.journey_cleanup_failed.set()
 
 
-def _kill_process_tree(pid):
+def _run_performance_journey(action_indices, worker=None, failed_cleanup=None):
+    # Keep a hung sync close from trapping the performance pool indefinitely.
+    # Each journey owns a dedicated thread, including its browser teardown.
+    worker = worker or _ActionTimeoutWorker(journey=set())
     try:
-        import psutil
-        root = psutil.Process(pid)
-    except Exception:
-        return
-
-    try:
-        procs = root.children(recursive=True) + [root]
-    except Exception:
-        procs = [root]
-
-    for proc in procs:
+        result = worker.run(Run_Sequential_Actions, (action_indices,), None)
+    finally:
+        # Capture late renderers before a closing transport can orphan them.
         try:
-            proc.terminate()
-        except Exception:
-            pass
-
-    try:
-        _gone, alive = psutil.wait_procs(procs, timeout=5)
-    except Exception:
-        alive = procs
-
-    for proc in alive:
+            browser_processes.snapshot(worker.journey)
+            verified = True
+        except Exception as error:
+            verified = False
+            CommonUtil.ExecLog(MODULE_NAME, f"Performance browser snapshot failed: {error}", 3)
         try:
-            proc.kill()
-        except Exception:
-            pass
+            closed = worker.run(_close_journey, (), _JOURNEY_CLOSE_TIMEOUT)
+        except Exception as error:
+            closed = False
+            node_health.track_timed_out_worker(worker)
+            CommonUtil.ExecLog(MODULE_NAME, f"Performance browser cleanup failed: {error}", 3)
+        finally:
+            worker.retire()
+        try:
+            closed = browser_processes.stop_journey(worker.journey) and closed and verified
+        except Exception as error:
+            CommonUtil.ExecLog(MODULE_NAME, f"Performance browser verification failed: {error}", 3)
+            closed = False
+        if not closed and failed_cleanup is not None:
+            failed_cleanup.set()
+    if not closed:
+        return "zeuz_failed", []
+    return result
 
 
 def _get_action_timeout():
@@ -295,7 +337,7 @@ def _run_action_with_timeout(run_function, data_set):
     if _action_worker is None:
         _action_worker = _ActionTimeoutWorker()
 
-    if _action_worker.is_stuck():
+    if _action_worker.is_stuck(grace=0.01):
         # Only a worker that owns a browser session is kept after a timeout
         # (see below). While its timed-out action is still running, this action
         # could only wait behind it for the whole action_timeout and then fail
@@ -311,14 +353,15 @@ def _run_action_with_timeout(run_function, data_set):
     try:
         with node_watchdog.allow_quiet_for_action(timeout):
             return _action_worker.run(run_function, (data_set,), timeout if timeout > 0 else None)
-    except TimeoutError:
+    except _ActionDeadlineExceeded as expired:
         timed_out_worker = _action_worker
         # Keep thread-affine sessions on their owning worker if the call finishes late.
-        if not thread_affine:
+        if not thread_affine and not timed_out_worker.owns_playwright:
             _action_worker = None
             timed_out_worker.retire()
         node_health.track_timed_out_worker(timed_out_worker)
-        _force_kill_hung_browser_sessions()
+        if expired.target is not None:
+            _force_kill_hung_browser_sessions(expired.target)
         CommonUtil.ExecLog(
             sModuleInfo,
             "Action exceeded the action_timeout of %s second(s) and was aborted. "
@@ -328,6 +371,11 @@ def _run_action_with_timeout(run_function, data_set):
         for message, level in x11_utils.recover_x11_for_hung_thread(timed_out_worker.thread):
             CommonUtil.ExecLog(sModuleInfo, message, level)
         return "zeuz_failed"
+    except TimeoutError as error:
+        CommonUtil.ExecLog(sModuleInfo, f"Action raised TimeoutError: {error}", 3)
+        return "zeuz_failed"
+
+
 def _get_conditional_element(args):
     data_set, module, wait = args
     return LocateElement.Get_Element(
@@ -1431,25 +1479,22 @@ def Run_Sequential_Actions(
                     # CommonUtil.perf_test_perf = perf_result
                     # CommonUtil.load_testing = False
 
-                elif "time base performance action" in action_name:
-                    CommonUtil.load_testing = True
-                    result, skip, perf_result = time_base_performance_action_handler(
-                        data_set,
-                        Run_Sequential_Actions,
-                        CommonUtil.get_timestamp,
-                    )
-                    CommonUtil.perf_test_perf = perf_result
-                    CommonUtil.load_testing = False
-
                 elif "performance action" in action_name:
+                    handler = (time_base_performance_action_handler if "time base" in action_name
+                               else performance_action_handler)
+                    previous = CommonUtil.load_testing
                     CommonUtil.load_testing = True
-                    result, skip, perf_result = performance_action_handler(
-                        data_set,
-                        Run_Sequential_Actions,
-                        CommonUtil.get_timestamp,
-                    )
-                    CommonUtil.perf_test_perf = perf_result
-                    CommonUtil.load_testing = False
+                    batch = _PerformanceBatch()
+                    try:
+                        result, skip, perf_result = handler(
+                            data_set, batch, CommonUtil.get_timestamp
+                        )
+                        CommonUtil.perf_test_perf = perf_result
+                    finally:
+                        batch.end()
+                        CommonUtil.load_testing = previous
+                    if batch.failed_cleanup.is_set():
+                        result = "zeuz_failed"
 
                 # If middle column == bypass action, store the data set for later use if needed
                 elif "bypass action" in action_name:
@@ -2683,9 +2728,10 @@ def Action_Handler(_data_set, action_row, _bypass_bug=True):
     sr.Set_Shared_Variables("screen_capture", screenshot.lower().strip())
     CommonUtil.set_screenshot_vars(sr.Shared_Variable_Export())
     # Common actions can capture a Playwright page, which belongs to the browser worker.
+    capture_type, capture_driver = CommonUtil.current_screenshot()
     use_playwright_worker = module == "playwright" or original_module == "playwright" or (
-        CommonUtil.screen_capture_type == "web"
-        and type(CommonUtil.screen_capture_driver).__module__.startswith("playwright.")
+        capture_type == "web"
+        and type(capture_driver).__module__.startswith("playwright.")
     )
 
     # Convert shared variables to their string equivalent
@@ -2819,7 +2865,7 @@ def _record_selenium_browser(action_name, data_set, result):
     owners = _browser_owners()
     driver_id = _row_driver_id(data_set)
     if action_name in ("open browser", "go to link", "open electron app", "switch browser"):
-        driver_id = selenium.current_driver_id or driver_id
+        driver_id = selenium._session().current_driver_id or driver_id
         owners[driver_id] = "selenium"
         sr.Set_Shared_Variables("zeuz_active_browser_backend", "selenium")
     elif action_name in ("tear down browser", "teardown"):
@@ -2827,7 +2873,7 @@ def _record_selenium_browser(action_name, data_set, result):
             owners.pop(driver_id, None)
         else:
             owners = {key: value for key, value in owners.items() if value != "selenium"}
-        if selenium.selenium_details:
+        if selenium._session().selenium_details:
             selenium._publish_active_browser()
         else:
             sr.Set_Shared_Variables("zeuz_active_browser_backend", "playwright")

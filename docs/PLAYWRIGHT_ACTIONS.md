@@ -117,6 +117,58 @@ Playwright-launched Chrome and Edge expose a Selenium CDP bridge as the existing
 
 This bridge is unavailable for Firefox and WebKit because Selenium's debugger attachment is Chromium-only. Commands that ChromeDriver itself does not support for debugger-attached sessions remain unsupported.
 
+## Browser lifetime and memory checks
+
+For automated runs, `zeuz_auto_teardown=on` closes browsers after each test.
+`False`, `off`, `on_run_end` and `on_run_start_and_end` allow reuse across
+test cases and deliveries of the same RunID. All modes close the browsers
+before the final report. Interactive debug sessions retain their existing
+cleanup controls.
+
+When the server omits the selected test cases or sends an empty list, the
+node keeps the RunID in progress until a final selection, DONE, CANCEL or a
+different RunID arrives. A local run can finish without this metadata.
+
+Each concurrent performance journey owns its browser sessions. Driver IDs
+can repeat in different journeys. An action deadline can interrupt only the
+local browser identified by that action. An application-level `TimeoutError`
+fails the action without interrupting retained browsers. If a timed-out worker
+is still running at the run boundary, the node withholds completion.
+
+The node closes Selenium sessions and Playwright's Selenium bridges, contexts,
+browsers and runtime. It checks its own browser, driver and Xvfb process trees
+and terminates survivors. A browser attached through an external CDP endpoint
+stays under its original owner's control. If cleanup fails, the node logs
+`Browser cleanup failed` and withholds the normal completion report. The
+existing watchdog can report the interrupted test as blocked.
+
+To diagnose memory pressure, set `zeuz_browser_memory=true` for a diagnostic
+run. Look for `BROWSER_MEMORY` JSON records in the node log. Sampling is off
+by default. Each record includes the RunID, case, phase and one row per
+process, including the node's Python process.
+
+- `test_end` samples memory before automatic teardown. Check for steadily
+  growing renderer counts, repeated browser launches, or growth in one PID
+  across similar tests. Record the peak while runs overlap as well.
+- `run_end` samples after verified cleanup. Only the Python node should
+  remain in that sample. Compare it with the next run's baseline.
+- On Linux, sum `pss_mib` across distinct PIDs when available. Proportional
+  set size divides shared pages among processes. Summing `rss_mib` counts
+  shared pages repeatedly. A process viewer can also show the same process's
+  memory on multiple thread rows. Virtual address space does not measure RAM.
+
+For parallel deployments, increase concurrency gradually while monitoring
+host `MemAvailable` and checking kernel OOM logs. Closing completed sessions
+cannot reduce the working set of browsers that are still running. If the
+active workload alone exhausts RAM, reduce concurrent runs or spread them
+across hosts. Close unused tabs and use per-test teardown where login reuse
+is unnecessary.
+
+To run the offline lifecycle tests, set `CHROME_BIN` to a local Chrome for
+Testing executable and put the matching `chromedriver` on `PATH`. Run
+`python -m pytest -q tests/test_browser_cleanup.py` with permission to inspect
+child processes. The real-browser cases use local pages and synthetic cookies.
+
 ## Network capture: Firefox/WebKit memory retention and OOM
 
 **Known limitation:** long-running Firefox or WebKit (Safari) sessions that use

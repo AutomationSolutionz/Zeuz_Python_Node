@@ -3775,23 +3775,23 @@ def execute_python_code(data_set):
                 Code = right
 
         Code = filepath_code if filepath_code else Code
-        sr.shared_variables["print"] = _print
-        previous_vars = set(sr.shared_variables)
-
         try:
             compiled = compile(Code, "<execute_python_code>", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
-            result = eval(compiled, sr.shared_variables)
-            if inspect.iscoroutine(result):
-                asyncio.run(result)
+            with sr.python_variables() as variables:
+                variables["print"] = _print
+                previous_vars = set(variables)
+                result = eval(compiled, variables)
+                if inspect.iscoroutine(result):
+                    asyncio.run(result)
         except: return CommonUtil.Exception_Handler(sys.exc_info())
 
         try:
-            current_vars = set(sr.shared_variables)
+            current_vars = set(variables)
             new_variables = current_vars - previous_vars - {'__builtins__'}
             removed_variables = previous_vars - current_vars  - {'__builtins__'}
 
             text = ("Newly declared variables:\n" +
-                    "\n".join([f"{str(i)[:50] + (' ...' if len(str(i)) > 50 else '')} = {str(sr.shared_variables[i])[:200] + (' ...' if len(str(sr.shared_variables[i])) > 200 else '')}" for i in new_variables]) if new_variables else ""
+                    "\n".join([f"{str(i)[:50] + (' ...' if len(str(i)) > 50 else '')} = {str(variables[i])[:200] + (' ...' if len(str(variables[i])) > 200 else '')}" for i in new_variables]) if new_variables else ""
                     )
             text += (
                 "\n\nBy default all the newly declared variables, functions are added in shared_variables\n" +
@@ -3800,7 +3800,7 @@ def execute_python_code(data_set):
                 "Cleanup the variables at the end of the code. Such as:\n" +
                 "del account_name\ndel function_name" if new_variables and CommonUtil.debug_status else ""
             )
-            text += "\nRemoved variables:\n" + "\n".join([f"{i} = {str(sr.shared_variables[i])[:200]}" for i in removed_variables]) if removed_variables else ""
+            text += "\nRemoved variables:\n" + "\n".join([str(i) for i in removed_variables]) if removed_variables else ""
             CommonUtil.ExecLog(sModuleInfo, text, 5)
 
             for var in sr.shared_variables:
