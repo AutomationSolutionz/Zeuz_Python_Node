@@ -2703,6 +2703,12 @@ def Action_Handler(_data_set, action_row, _bypass_bug=True):
             CommonUtil.ExecLog(sModuleInfo, "Can't find module for %s" % module, 3)
             return "zeuz_failed"
         run_function = getattr(eval(module), function)  # create a reference to the function
+        if module in ("selenium", "playwright") and function in ("Switch_Browser", "Tear_Down_Selenium"):
+            # Resolve the ID after variable substitution, on the Playwright owner thread.
+            from Framework.Built_In_Automation.Web import browser_sessions
+            run_function = (browser_sessions.switch_browser if function == "Switch_Browser"
+                            else browser_sessions.teardown)
+            use_playwright_worker = True
         # Capture the BEFORE-action screen (debug/chatbot only) so the validator can
         # compare it against the AFTER capture taken once the action completes.
         if not use_playwright_worker:
@@ -2725,8 +2731,6 @@ def Action_Handler(_data_set, action_row, _bypass_bug=True):
         else:
             with vtimed(f"SA.run_action [{module}.{function}]"):
                 result = _run_action_with_timeout(run_function, data_set)  # Execute action, enforcing action_timeout
-        if module == "selenium":
-            _record_selenium_browser(action_name, data_set, result)
         if post_sleep:
             time.sleep(post_sleep)
         elif module in CommonUtil.global_sleep and "_all_" in CommonUtil.global_sleep[module]:
@@ -2809,30 +2813,6 @@ def _route_playwright_action(action_name, action_subfield, data_set):
     if active == "selenium":
         return action_subfield
     return re.sub("selenium", "playwright", action_subfield, flags=re.IGNORECASE)
-
-
-def _record_selenium_browser(action_name, data_set, result):
-    if result in failed_tag_list or action_name not in (
-        "open browser", "go to link", "open electron app", "switch browser", "tear down browser", "teardown"
-    ):
-        return
-    owners = _browser_owners()
-    driver_id = _row_driver_id(data_set)
-    if action_name in ("open browser", "go to link", "open electron app", "switch browser"):
-        driver_id = selenium.current_driver_id or driver_id
-        owners[driver_id] = "selenium"
-        sr.Set_Shared_Variables("zeuz_active_browser_backend", "selenium")
-    elif action_name in ("tear down browser", "teardown"):
-        if _row_driver_id(data_set, default=""):
-            owners.pop(driver_id, None)
-        else:
-            owners = {key: value for key, value in owners.items() if value != "selenium"}
-        if selenium.selenium_details:
-            selenium._publish_active_browser()
-        else:
-            sr.Set_Shared_Variables("zeuz_active_browser_backend", "playwright")
-    sr.Set_Shared_Variables("zeuz_browser_backends", owners)
-    CommonUtil.set_screenshot_vars(sr.Shared_Variable_Export())
 
 
 '''if 49 pass

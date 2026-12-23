@@ -308,12 +308,15 @@ def _attach_selenium_bridge(state, browser_name, debugger_address, driver_path=N
 
 
 def _close_selenium_bridge(state):
-    driver = state.pop("selenium_bridge", None)
+    driver = state.get("selenium_bridge")
     if driver is not None:
         try:
             driver.quit()
         except Exception:
             _log("Unable to close Selenium compatibility bridge", 2)
+            return False
+    state.pop("selenium_bridge", None)
+    return True
 
 
 def _parse(value):
@@ -711,42 +714,54 @@ def Open_Electron_App(data_set):
 
 
 def Tear_Down_Selenium(data_set=()):
-    try:
-        requested = (
-            _driver_id(data_set)
-            if any(_key(left) in ("driverid", "drivertag") for left, _, _ in _rows(data_set))
-            else None
-        )
-        ids = [requested] if requested else list(_browser_state.playwright_details)
-        for driver_id in ids:
-            state = _browser_state.playwright_details.pop(driver_id, None)
-            if not state:
-                continue
-            try:
-                _stop_network_capture(state)
-                _close_selenium_bridge(state)
-                state["context"].close()
-            finally:
-                state["browser"].close()
-        owners = sr.Get_Shared_Variables("zeuz_browser_backends", log=False)
-        owners = owners if isinstance(owners, dict) else {}
-        for driver_id in ids:
-            if owners.get(driver_id) == "playwright":
-                owners.pop(driver_id, None)
-        sr.Set_Shared_Variables("zeuz_browser_backends", owners)
-        if _browser_state.playwright_details:
-            _set_active(next(iter(_browser_state.playwright_details)))
+    from Framework.Built_In_Automation.Web import browser_sessions
+
+    result = _close_sessions(browser_sessions.target(data_set)[0])
+    browser_sessions.restore_active()
+    return result
+
+
+def _close_sessions(driver_id):
+    details = _browser_state.playwright_details
+    if driver_id and driver_id not in details:
+        return _fail(f"Playwright driver '{driver_id}' not found")
+    failed = False
+    for key in [driver_id] if driver_id else list(details):
+        state = details[key]
+        try:
+            _stop_network_capture(state)
+        except Exception as error:
+            _log(f"Cannot stop network capture for '{key}': {error}", 2)
+            failed = True
+        bridge_closed = _close_selenium_bridge(state)
+        try:
+            state["context"].close()
+        except Exception as error:
+            _log(f"Cannot close context '{key}': {error}", 2)
+            failed = True
+        try:
+            state["browser"].close()
+        except Exception as error:
+            _log(f"Cannot close browser '{key}': {error}", 2)
+            failed = True
+            continue
+        if bridge_closed:
+            del details[key]
         else:
-            if _browser_state._playwright is not None:
+            failed = True
+
+    if _browser_state.current_driver_id not in details:
+        _browser_state.current_driver_id = next(iter(details), None)
+    if not details:
+        _browser_state.playwright_page = None
+        if _browser_state._playwright is not None:
+            try:
                 _browser_state._playwright.stop()
-            _browser_state._playwright = None
-            _browser_state.current_driver_id = _browser_state.playwright_page = None
-            sr.Remove_From_Shared_Variables("playwright_page")
-            _publish_selenium_bridge(None)
-        return "passed"
-    except Exception:
-        _log("Unable to tear down Playwright browsers", 2)
-        return "passed"
+                _browser_state._playwright = None
+            except Exception as error:
+                _log(f"Cannot stop Playwright: {error}", 2)
+                failed = True
+    return "zeuz_failed" if failed else "passed"
 
 
 def Switch_Browser(data_set):

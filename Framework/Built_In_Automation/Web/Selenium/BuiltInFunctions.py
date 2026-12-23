@@ -1178,7 +1178,8 @@ def Go_To_Link(dataset: Dataset) -> ReturnType:
                 .lower()
                 != browser_map[dependency["Browser"]]
             ):
-                Tear_Down_Selenium()  # If dependency is changed then teardown and relaunch selenium driver
+                if _close_sessions("") != "passed":  # Browser dependency changed.
+                    return "zeuz_failed"
             CommonUtil.ExecLog(
                 sModuleInfo, "Browser not previously opened, doing so now", 1
             )
@@ -3410,87 +3411,36 @@ def Select_Deselect(step_data):
 
 
 @logger
-def Tear_Down_Selenium(step_data=[]):
-    sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-    global selenium_driver
-    global selenium_details
+def Tear_Down_Selenium(step_data=()):
+    from Framework.Built_In_Automation.Web import browser_sessions
+
+    result = _close_sessions(browser_sessions.target(step_data)[0])
+    browser_sessions.restore_active()
+    return result
+
+
+def _close_sessions(driver_id):
     global current_driver_id
-    try:
-        driver_id = ""
-        for left, mid, right in step_data:
-            left = left.replace(" ", "").replace("_", "").replace("-", "").lower()
-            if left == "driverid":
-                driver_id = right.strip()
-
-        if not driver_id:
-            CommonUtil.Join_Thread_and_Return_Result(
-                "screenshot"
-            )  # Let the capturing screenshot end in thread
-            for driver in selenium_details:
-                try:
-                    selenium_details[driver]["driver"].quit()
-                    CommonUtil.ExecLog(
-                        sModuleInfo, "Teared down driver_id='%s'" % driver, 1
-                    )
-                except:
-                    errMsg = (
-                        "Unable to tear down driver_id='%s'. may already been killed"
-                        % driver
-                    )
-                    CommonUtil.ExecLog(sModuleInfo, errMsg, 2)
-                    CommonUtil.Exception_Handler(sys.exc_info(), None, errMsg)
-            Shared_Resources.Remove_From_Shared_Variables("selenium_driver")
-            selenium_details = {}
-            selenium_driver = None
-
-        elif driver_id not in selenium_details:
-            CommonUtil.ExecLog(
-                sModuleInfo,
-                "Driver_id='%s' not found. So could not tear down" % driver_id,
-                2,
-            )
-
-        else:
-            try:
-                selenium_details[driver_id]["driver"].quit()
-                CommonUtil.ExecLog(
-                    sModuleInfo, "Teared down driver_id='%s'" % driver_id, 1
-                )
-            except:
-                CommonUtil.ExecLog(
-                    sModuleInfo,
-                    "Unable to tear down driver_id='%s'. may already been killed"
-                    % driver_id,
-                    2,
-                )
-            del selenium_details[driver_id]
-            if selenium_details:
-                for driver in selenium_details:
-                    selenium_driver = selenium_details[driver]["driver"]
-                    Shared_Resources.Set_Shared_Variables(
-                        "selenium_driver", selenium_driver
-                    )
-                    CommonUtil.ExecLog(
-                        sModuleInfo,
-                        "Current driver is set to driver_id='%s'" % driver,
-                        1,
-                    )
-                    current_driver_id = driver
-                    break
-            else:
-                Shared_Resources.Remove_From_Shared_Variables("selenium_driver")
-                selenium_driver = None
-                current_driver_id = driver_id
-
-        if not selenium_details:  # other browsers may still be using the shared display
-            _stop_vdisplay()
-
-        return "passed"
-    except Exception:
-        errMsg = "Unable to tear down selenium browsers. may already be killed"
-        # return CommonUtil.Exception_Handler(sys.exc_info(), None, errMsg)
-        CommonUtil.ExecLog(sModuleInfo, errMsg, 2)
-        return "passed"
+    if driver_id and driver_id not in selenium_details:
+        CommonUtil.ExecLog(MODULE_NAME, f"Selenium driver '{driver_id}' not found", 3)
+        return "zeuz_failed"
+    if not driver_id:
+        CommonUtil.Join_Thread_and_Return_Result("screenshot")
+    failed = False
+    for key in [driver_id] if driver_id else list(selenium_details):
+        try:
+            selenium_details[key]["driver"].quit()
+        except Exception as error:
+            CommonUtil.ExecLog(MODULE_NAME, f"Cannot close Selenium driver '{key}': {error}", 3)
+            failed = True
+            continue  # Keep the handle for another cleanup attempt.
+        del selenium_details[key]
+        CommonUtil.ExecLog(MODULE_NAME, f"Teared down driver_id='{key}'", 1)
+    if current_driver_id not in selenium_details:
+        current_driver_id = next(iter(selenium_details), None)
+    if not selenium_details:
+        _stop_vdisplay()
+    return "zeuz_failed" if failed else "passed"
 
 
 @logger
@@ -3500,14 +3450,8 @@ def Switch_Browser(step_data):
     global selenium_details
     global current_driver_id
     try:
-        driver_id = ""
-        for left, mid, right in step_data:
-            left = left.replace(" ", "").replace("_", "").replace("-", "").lower()
-            if left == "driverid":
-                driver_id = right.strip()
-
-        if not driver_id:
-            driver_id = "default"
+        from Framework.Built_In_Automation.Web import browser_sessions
+        driver_id = browser_sessions.target(step_data)[0] or "default"
 
         if driver_id not in selenium_details:
             CommonUtil.ExecLog(
@@ -3527,10 +3471,7 @@ def Switch_Browser(step_data):
 
         return "passed"
     except Exception:
-        errMsg = "Unable to tear down selenium browsers. may already be killed"
-        # return CommonUtil.Exception_Handler(sys.exc_info(), None, errMsg)
-        CommonUtil.ExecLog(sModuleInfo, errMsg, 2)
-        return "passed"
+        return CommonUtil.Exception_Handler(sys.exc_info())
 
 
 @logger

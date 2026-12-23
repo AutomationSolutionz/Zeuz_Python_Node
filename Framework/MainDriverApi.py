@@ -807,18 +807,14 @@ def zip_and_delete_tc_folder(
 
 def cleanup_driver_instances():  # cleans up driver(selenium, appium) instances
     try:  # if error happens. we don't care, main driver should not stop, pass in exception
-        import Framework.Built_In_Automation.Web.Selenium.BuiltInFunctions as Selenium
         try:
-            Selenium.Tear_Down_Selenium()
-        except:
-            pass
-        if shared.Test_Shared_Variables("playwright_page"):
-            try:
-                from Framework.Built_In_Automation.Sequential_Actions import sequential_actions
-                from Framework.Built_In_Automation.Web.Playwright import BuiltInFunctions as Playwright
-                sequential_actions._run_action_with_timeout(Playwright.Tear_Down_Selenium, [])
-            except Exception:
-                pass
+            from Framework.Built_In_Automation.Sequential_Actions import sequential_actions
+            from Framework.Built_In_Automation.Web import browser_sessions
+            result = sequential_actions._run_action_with_timeout(browser_sessions.teardown, [])
+            if result in failed_tag_list:
+                CommonUtil.ExecLog("cleanup_driver_instances", "Browser cleanup incomplete", 2)
+        except Exception as error:
+            CommonUtil.ExecLog("cleanup_driver_instances", f"Browser cleanup failed: {error}", 2)
         if shared.Test_Shared_Variables("appium_details"):
             import Framework.Built_In_Automation.Mobile.CrossPlatform.Appium.BuiltInFunctions as Appium
             driver = shared.Remove_From_Shared_Variables("appium_details")
