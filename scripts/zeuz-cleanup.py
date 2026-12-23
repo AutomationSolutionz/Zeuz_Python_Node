@@ -3,6 +3,9 @@
 sudo python3 -I zeuz-cleanup.py audit      # read only (default)
 sudo python3 -I zeuz-cleanup.py install    # scheduled cleanup, three calendar months
 sudo python3 -I zeuz-cleanup.py remove     # stop and remove only this installation
+
+Scheduled scans require 12 hours of observed inactivity before SIGTERM.
+No SIGKILL or memory-pressure override. An audit does not advance the clock.
 """
 import argparse
 import calendar
@@ -29,7 +32,8 @@ UNITS = Path('/etc/systemd/system')
 TIMER = UNITS / (NAME + '.timer')
 SERVICE = UNITS / (NAME + '.service')
 SYSTEMCTL = '/usr/bin/systemctl' if Path('/usr/bin/systemctl').exists() else '/bin/systemctl'
-HZ = os.sysconf('SC_CLK_TCK')
+IDLE_GRACE = 12 * 60 * 60
+MAX_SCAN_GAP = 45 * 60
 PAGE = os.sysconf('SC_PAGE_SIZE')
 DRIVERS = {'chromedriver', 'msedgedriver', 'geckodriver'}
 BROWSERS = {'chrome', 'chromium', 'chromium-browser', 'chrome-headless-shell',
@@ -117,7 +121,9 @@ def manage(action):
         atomic(TIMER, TIMER_TEXT, 0o644)
         systemctl('daemon-reload')
         systemctl('enable', '--now', TIMER.name)
+        systemctl('is-active', TIMER.name)
         log('Installed. Cleanup ends at', end.isoformat(), 'UTC.')
+        log('Checks every 30 minutes. Minimum observed idle time: 12 hours. SIGTERM only.')
         log('View with sudo journalctl -u', SERVICE.name)
     else:
         check_home()
@@ -270,10 +276,6 @@ def stop(r, previous, live):
         signal.pidfd_send_signal(fd,signal.SIGTERM)
         if poll.poll(5000):
             log('EXIT',r['pid'])
-        elif r['role']=='driver' and verify(r,previous,live):
-            log('KILL unresponsive driver',r['pid'])
-            signal.pidfd_send_signal(fd,signal.SIGKILL)
-            log('EXIT' if poll.poll(2000) else 'STILL_RUNNING',r['pid'])
         else:
             log('STILL_RUNNING, no forced kill',r['pid'])
     finally:
@@ -284,10 +286,15 @@ def prior(r,previous):
         return {}
     return previous
 
-def confirmed(r,previous,now):
-    return (previous.get('candidate',False) and
-            25*60 <= now-previous['observed'] <= 45*60 and
-            r['ticks']==previous['ticks'])
+def idle_since(r,previous,now):
+    # Count only consecutive eligible scans. Process age before the first
+    # sighting and time spent with the scheduler disabled are not evidence.
+    if ('idle_since' in previous and
+            0 <= previous['idle_since'] <= previous['observed'] < now and
+            now-previous['observed'] <= MAX_SCAN_GAP and
+            r['ticks']==previous['ticks']):
+        return previous['idle_since']
+    return now
 
 def scan(scheduled):
     boot=(PROC/'sys/kernel/random/boot_id').read_text().strip()
@@ -327,7 +334,7 @@ def scan(scheduled):
         if role not in ('driver','browser','playwright','node','display'):
             continue
         rec={k:r[k] for k in ('uid','exe','role','ticks','rss')}
-        rec.update(observed=now,owner=node,chain=chain,candidate=False)
+        rec.update(observed=now,owner=node,chain=chain)
         new[key]=rec
         if r['parent']!=1 or role in ('node','display'):
             continue
@@ -336,15 +343,18 @@ def scan(scheduled):
             if why:
                 log('SKIP',role,r['pid'],why)
                 continue
-            rec['candidate']=True
-            if scheduled and confirmed(r,previous,now) and time.time()<float(EXPIRY.read_text()):
+            rec['idle_since']=idle_since(r,previous,now)
+            idle_seconds=now-rec['idle_since']
+            if scheduled and idle_seconds >= IDLE_GRACE and time.time()<float(EXPIRY.read_text()):
                 stop(r,rec,live)
-                rec['candidate']=False
+                # Even a failed attempt must earn a new full grace period.
+                rec.pop('idle_since',None)
             else:
-                log('WATCH',role,r['pid'],'RSS_MiB',r['rss'],'no signal')
+                log('WATCH',role,r['pid'],'RSS_MiB',r['rss'],
+                    'observed_idle_minutes',int(idle_seconds//60),'no signal')
         except (OSError,ValueError,IndexError) as exc:
             log('SKIP',role,r['pid'],type(exc).__name__)
-            rec['candidate']=False
+            rec.pop('idle_since',None)
     log('COUNTS',totals)
     if scheduled:
         atomic(STATE,json.dumps(dict(boot=boot,rows=new)))

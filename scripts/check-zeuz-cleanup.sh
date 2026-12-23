@@ -1,8 +1,9 @@
 #!/bin/sh
 # ZeuZ cleanup scheduler. Run one command at a time.
-# cd scripts
+# Run from the directory containing this file and zeuz-cleanup.py.
 
-## Install and register with systemd. This also enables the 30-minute timer.
+## First installation needs only this command. It enables and starts the timer.
+## Checks every 30 minutes. SIGTERM only after at least 12 observed idle hours.
 # sudo sh check-zeuz-cleanup.sh install
 #
 # Enable or disable scheduled cleanup without uninstalling
@@ -46,7 +47,7 @@ service=zeuz-orphan-cleanup.service
 usage() {
     cat <<EOF
 Usage: sudo sh $0 [command]
-  install            Register and start the systemd service and timer (every 30 minutes for three months)
+  install            Register and start the 30-minute timer for three months
   check              Read-only audit, timer status, next run and logs (default)
   audit              Inspect processes without sending signals
   status             Show timer status and the last service result
@@ -56,6 +57,7 @@ Usage: sudo sh $0 [command]
   scheduler add      Enable at boot and start the installed timer (alias: enable)
   scheduler remove   Disable at boot and stop the timer, keeping files (alias: disable)
   remove             Stop and uninstall the scheduler and delete its observation state
+Cleanup requires 12 hours of observed inactivity. No forced kills.
 Timer controls do not reset the three-month expiry or interrupt an ongoing scan.
 EOF
 }
