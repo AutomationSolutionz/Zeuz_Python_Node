@@ -197,9 +197,9 @@ def close_playwright_sessions(timeout=15):
         return True
     worker = _action_worker
     if worker is None or threading.current_thread() is worker.thread:
-        return pw.Tear_Down_Selenium() == "passed"
+        return pw._teardown() == "passed"
     try:
-        return worker.run(pw.Tear_Down_Selenium, (), timeout) == "passed"
+        return worker.run(pw._teardown, (), timeout) == "passed"
     except _ActionDeadlineExceeded:
         node_health.track_timed_out_worker(worker)
         CommonUtil.ExecLog(MODULE_NAME, "Timed out waiting for Playwright shutdown", 3)
@@ -216,10 +216,10 @@ def _close_journey():
     success = True
     try:
         if pw is not None:
-            success = pw._teardown(publish=False) == "passed"
+            success = pw._teardown() == "passed"
     finally:
         if se is not None and se._session().selenium_details:
-            success = se.Tear_Down_Selenium() == "passed" and success
+            success = se._close_session(se._session()) == "passed" and success
     return success
 
 
@@ -2792,6 +2792,12 @@ def Action_Handler(_data_set, action_row, _bypass_bug=True):
             CommonUtil.ExecLog(sModuleInfo, "Can't find module for %s" % module, 3)
             return "zeuz_failed"
         run_function = getattr(eval(module), function)  # create a reference to the function
+        if module in ("selenium", "playwright") and function in ("Switch_Browser", "Tear_Down_Selenium"):
+            # Resolve the ID after variable substitution, on the Playwright owner thread.
+            from Framework.Built_In_Automation.Web import browser_sessions
+            run_function = (browser_sessions.switch_browser if function == "Switch_Browser"
+                            else browser_sessions.teardown)
+            use_playwright_worker = True
         # Capture the BEFORE-action screen (debug/chatbot only) so the validator can
         # compare it against the AFTER capture taken once the action completes.
         if not use_playwright_worker:
@@ -2819,8 +2825,6 @@ def Action_Handler(_data_set, action_row, _bypass_bug=True):
             action = run_browser_action
         with vtimed(f"SA.run_action [{module}.{function}]"):
             result = _run_action_with_timeout(action, data_set)
-        if module == "selenium":
-            _record_selenium_browser(action_name, data_set, result)
         if post_sleep:
             time.sleep(post_sleep)
         elif module in CommonUtil.global_sleep and "_all_" in CommonUtil.global_sleep[module]:
@@ -2903,30 +2907,6 @@ def _route_playwright_action(action_name, action_subfield, data_set):
     if active == "selenium":
         return action_subfield
     return re.sub("selenium", "playwright", action_subfield, flags=re.IGNORECASE)
-
-
-def _record_selenium_browser(action_name, data_set, result):
-    if result in failed_tag_list or action_name not in (
-        "open browser", "go to link", "open electron app", "switch browser", "tear down browser", "teardown"
-    ):
-        return
-    owners = _browser_owners()
-    driver_id = _row_driver_id(data_set)
-    if action_name in ("open browser", "go to link", "open electron app", "switch browser"):
-        driver_id = selenium._session().current_driver_id or driver_id
-        owners[driver_id] = "selenium"
-        sr.Set_Shared_Variables("zeuz_active_browser_backend", "selenium")
-    elif action_name in ("tear down browser", "teardown"):
-        if _row_driver_id(data_set, default=""):
-            owners.pop(driver_id, None)
-        else:
-            owners = {key: value for key, value in owners.items() if value != "selenium"}
-        if selenium._session().selenium_details:
-            selenium._publish_active_browser()
-        else:
-            sr.Set_Shared_Variables("zeuz_active_browser_backend", "playwright")
-    sr.Set_Shared_Variables("zeuz_browser_backends", owners)
-    CommonUtil.set_screenshot_vars(sr.Shared_Variable_Export())
 
 
 '''if 49 pass

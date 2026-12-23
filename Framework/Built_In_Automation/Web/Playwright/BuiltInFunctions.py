@@ -503,7 +503,7 @@ def _launch(data_set):
         except Error:
             browser, context = state["browser"], state["context"]
             if not browser.is_connected() or context not in browser.contexts:
-                Tear_Down_Selenium([("driver id", "optional parameter", driver_id)])
+                _teardown(driver_id)
                 state = None
             elif page.is_closed():
                 pages = [page for page in context.pages if not page.is_closed()]
@@ -641,7 +641,7 @@ def _launch(data_set):
         _set_active(driver_id)
         return state
     except BaseException:
-        Tear_Down_Selenium([("driver id", "optional parameter", driver_id)])
+        _teardown(driver_id)
         raise
 
 
@@ -754,6 +754,7 @@ def Open_Electron_App(data_set):
 
 
 def _close_session(state):
+    bridge = state.get("selenium_bridge")
     # A failed listener, bridge or context must never skip browser.close().
     operations = [
         ("network capture", lambda: _stop_network_capture(state)),
@@ -776,29 +777,41 @@ def _close_session(state):
                         continue
                 except Exception:
                     pass
+            if name == "Selenium bridge" and bridge is not None:
+                state["selenium_bridge"] = bridge
+            if name in ("browser", "Selenium bridge"):
+                state["retry_close"] = True
             _log(f"Failed to close Playwright {name}: {error}", 2)
             success = False
     return success
 
 
 def Tear_Down_Selenium(data_set=()):
-    return _teardown(data_set, publish=True)
+    from .. import browser_sessions
+    result = _close_sessions(browser_sessions.target(data_set)[0])
+    browser_sessions.restore_active()
+    return result
 
 
-def _teardown(data_set=(), *, publish):
-    requested = (
-        _driver_id(data_set)
-        if any(_key(left) in ("driverid", "drivertag") for left, _, _ in _rows(data_set))
-        else None
-    )
+def _close_sessions(driver_id):
+    return _teardown(driver_id, allow_retry=True)
+
+
+def _teardown(requested="", *, allow_retry=False):
     details = _browser_state.playwright_details
-    ids = [requested] if requested else list(details)
+    if requested and requested not in details:
+        return _fail(f"Playwright driver '{requested}' not found")
     success = True
-    for driver_id in ids:
-        state = details.pop(driver_id, None)
-        if state is not None and not _close_session(state):
+    for driver_id in [requested] if requested else list(details):
+        state = details.pop(driver_id)
+        state.pop("retry_close", None)
+        if not _close_session(state):
             success = False
+            if allow_retry and state.get("retry_close"):
+                details[driver_id] = state
 
+    if _browser_state.current_driver_id not in details:
+        _browser_state.current_driver_id = next(iter(details), None)
     if not details:
         manager, _browser_state._playwright = _browser_state._playwright, None
         _browser_state.current_driver_id = _browser_state.playwright_page = None
@@ -809,18 +822,6 @@ def _teardown(data_set=(), *, publish):
                 _log(f"Failed to stop Playwright: {error}", 2)
                 success = False
 
-    if publish and ids:
-        owners = sr.Get_Shared_Variables("zeuz_browser_backends", log=False)
-        owners = owners if isinstance(owners, dict) else {}
-        for driver_id in ids:
-            if owners.get(driver_id) == "playwright":
-                owners.pop(driver_id, None)
-        sr.Set_Shared_Variables("zeuz_browser_backends", owners)
-        if details:
-            _set_active(next(iter(details)))
-        else:
-            sr.Remove_From_Shared_Variables("playwright_page")
-            _publish_selenium_bridge(None)
     return "passed" if success else "zeuz_failed"
 
 

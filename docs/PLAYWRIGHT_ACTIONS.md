@@ -2,6 +2,13 @@
 
 Set the runtime shared variable `zeuz_browser_driver` to `playwright` to run existing `selenium action` rows with Playwright, or use `playwright action` directly. Without that value, Selenium routing is unchanged. `open electron app` and `accessibility test` remain Selenium-owned.
 
+## Browser ownership and cleanup
+
+- `tear down browser` and `teardown` with no driver ID close all Selenium and Playwright sessions on the current browser worker. Use the optional `browser driver` row with `selenium` or `playwright` to limit cleanup to one backend.
+- For a named `driver id` or `driver tag`, switch and teardown check the live sessions even after shared variables are cleared. A missing ID fails. If both backends use the same ID, specify `browser driver` to select one.
+- Closing a background session preserves the active browser. Closing the last session of one backend restores the other backend when available.
+- Cleanup attempts every selected session and reports failures. Repeating an unscoped teardown with no browsers open succeeds.
+
 ## Supported actions
 
 The Playwright declaration set contains exactly these 55 Selenium-compatible actions:

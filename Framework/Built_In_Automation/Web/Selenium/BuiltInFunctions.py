@@ -1275,7 +1275,8 @@ def Go_To_Link(dataset: Dataset) -> ReturnType:
                 .lower()
                 != browser_map[dependency["Browser"]]
             ):
-                Tear_Down_Selenium()  # If dependency is changed then teardown and relaunch selenium driver
+                if _close_sessions(driver_id) != "passed":
+                    return "zeuz_failed"
             CommonUtil.ExecLog(
                 sModuleInfo, "Browser not previously opened, doing so now", 1
             )
@@ -3536,14 +3537,17 @@ def close_all_sessions():
 
 @logger
 def Tear_Down_Selenium(step_data=()):
-    requested = ""
-    for left, _, right in step_data:
-        if left.replace(" ", "").replace("_", "").replace("-", "").lower() == "driverid":
-            requested = right.strip()
-    return _close_session(_session(), requested)
+    from .. import browser_sessions
+    result = _close_sessions(browser_sessions.target(step_data)[0])
+    browser_sessions.restore_active()
+    return result
 
 
-def _close_session(session, requested=""):
+def _close_sessions(driver_id):
+    return _close_session(_session(), driver_id, allow_retry=True)
+
+
+def _close_session(session, requested="", *, allow_retry=False):
     normal = session is sys.modules[__name__]
     if normal and not requested:
         try:
@@ -3554,13 +3558,9 @@ def _close_session(session, requested=""):
     with _session_lock:
         details = session.selenium_details
         if requested and requested not in details:
-            CommonUtil.ExecLog(MODULE_NAME, f"Driver_id='{requested}' not found", 2)
-            return "passed"
+            CommonUtil.ExecLog(MODULE_NAME, f"Driver_id='{requested}' not found", 3)
+            return "zeuz_failed"
         closing = {key: details.pop(key) for key in ([requested] if requested else list(details))}
-        session.current_driver_id = next(iter(details), None)
-        session.selenium_driver = details[session.current_driver_id]["driver"] if details else None
-        if not details:
-            _parallel_sessions.pop(id(session), None)
 
     success = True
     for driver_id, detail in closing.items():
@@ -3569,12 +3569,17 @@ def _close_session(session, requested=""):
         except Exception as error:
             CommonUtil.ExecLog(MODULE_NAME, f"Failed to quit driver_id='{driver_id}': {error}", 2)
             success = False
+            if allow_retry:
+                with _session_lock:
+                    details.setdefault(driver_id, detail)
 
-    if session is _session():
-        if details:
-            Shared_Resources.Set_Shared_Variables("selenium_driver", session.selenium_driver)
-        else:
-            Shared_Resources.Remove_From_Shared_Variables("selenium_driver")
+    with _session_lock:
+        if session.current_driver_id not in details:
+            session.current_driver_id = next(iter(details), None)
+        session.selenium_driver = details[session.current_driver_id]["driver"] if details else None
+        if not details:
+            _parallel_sessions.pop(id(session), None)
+
     if normal and not details and not _parallel_sessions:
         try:
             _stop_vdisplay()
@@ -3589,14 +3594,8 @@ def Switch_Browser(step_data):
     selenium_details = _session().selenium_details
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
     try:
-        driver_id = ""
-        for left, mid, right in step_data:
-            left = left.replace(" ", "").replace("_", "").replace("-", "").lower()
-            if left == "driverid":
-                driver_id = right.strip()
-
-        if not driver_id:
-            driver_id = "default"
+        from .. import browser_sessions
+        driver_id = browser_sessions.target(step_data)[0] or "default"
 
         if driver_id not in selenium_details:
             CommonUtil.ExecLog(
@@ -3617,10 +3616,7 @@ def Switch_Browser(step_data):
 
         return "passed"
     except Exception:
-        errMsg = "Unable to tear down selenium browsers. may already be killed"
-        # return CommonUtil.Exception_Handler(sys.exc_info(), None, errMsg)
-        CommonUtil.ExecLog(sModuleInfo, errMsg, 2)
-        return "passed"
+        return CommonUtil.Exception_Handler(sys.exc_info())
 
 
 @logger
