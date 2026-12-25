@@ -595,7 +595,7 @@ def test_expired_performance_batch_rejects_queued_and_late_launches(node, monkey
 
 
 @pytest.fixture
-def chrome(node, monkeypatch):
+def chrome(node, monkeypatch, tmp_path):
     """Run offline with a matching Chrome for Testing and ChromeDriver pair."""
     binary = os.environ.get("CHROME_BIN") or shutil.which("google-chrome")
     driver = shutil.which("chromedriver")
@@ -614,10 +614,21 @@ def chrome(node, monkeypatch):
     main.shared.shared_variables.update(
         zeuz_auto_teardown=False, zeuz_browser_driver="playwright"
     )
+    recovery = processes.browser_recovery
+    monkeypatch.setattr(recovery, "_guard", None)
+    monkeypatch.setattr(recovery, "_manifest", None)
+    recovery.start(tmp_path / "browser-owners")
     try:
         yield {"chrome": {"binary_location": binary, "driver_path": driver}}
     finally:
-        main.cleanup_driver_instances()
+        try:
+            main.cleanup_driver_instances()
+            if os.name == "posix":
+                assert recovery.guard_pid() and not recovery._manifest.exists()
+        finally:
+            if recovery._guard:
+                recovery._guard.stdin.close()
+                recovery._guard.wait(timeout=5)
 
 
 @pytest.mark.parametrize("backend", ["selenium", "playwright"])

@@ -8,13 +8,13 @@ driver. Never search the host by executable name, display number or port.
 import json
 import os
 import threading
-import time
 from contextlib import contextmanager
 
 import psutil
 from selenium.webdriver.chrome.service import Service
 
-from Framework.Utilities import CommonUtil
+from Framework.Utilities import browser_recovery
+from Framework.Utilities.browser_recovery import live as _live
 
 
 _roots = set()
@@ -50,6 +50,8 @@ def in_journey():
 
 
 def parallel():
+    from Framework.Utilities import CommonUtil
+
     return in_journey() or getattr(CommonUtil, "load_testing", False)
 
 
@@ -58,7 +60,40 @@ def action_cancelled():
     return action is not None and action.cancelled.is_set()
 
 
+_restarting = threading.Event()
+
+
+def prepare_restart(timeout=15, *, stop_children=None):
+    """A frozen worker must not block watchdog recovery or allow another launch."""
+    _restarting.set()
+    verified = threading.Event()
+
+    def cleanup():
+        try:
+            if not stop_remaining():
+                return
+            if stop_children is not None:
+                stop_children()
+                # A driver launch already in flight may have registered late.
+                if not stop_remaining():
+                    return
+            verified.set()
+        except Exception as error:
+            print(f"[watchdog] Browser verification failed: {error}", flush=True)
+
+    worker = threading.Thread(target=cleanup, name="zeuz_verify_browsers", daemon=True)
+    worker.start()
+    worker.join(timeout)
+    return verified.is_set()
+
+
+def restart_failed():
+    _restarting.clear()
+
+
 def check_launch():
+    if _restarting.is_set():
+        raise RuntimeError("Browser launch cancelled during node restart")
     if action_cancelled():
         raise RuntimeError("Browser launch cancelled after action timeout")
 
@@ -89,6 +124,7 @@ def track(process, *, include_children=False, shared=False):
         with _lock:
             _roots.add(root)
             _owned.add(root)
+            browser_recovery.publish(_owned)
             if not shared and in_journey():
                 _local.journey.add(root)
         if include_children:
@@ -97,6 +133,7 @@ def track(process, *, include_children=False, shared=False):
             descendants = root.children(recursive=True)
             with _lock:
                 _owned.update(descendants)
+                browser_recovery.publish(_owned)
                 if not shared and in_journey():
                     _local.journey.update(descendants)
         return root
@@ -122,17 +159,6 @@ def track_driver(driver):
     )
 
 
-def _live(processes):
-    alive = set()
-    for proc in processes:
-        try:
-            if proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE:
-                alive.add(proc)
-        except psutil.NoSuchProcess:
-            pass
-    return alive
-
-
 def snapshot(journey=None):
     with _lock:
         roots = set(_roots) if journey is None else _roots.intersection(journey)
@@ -147,6 +173,7 @@ def snapshot(journey=None):
         _roots.difference_update(roots - alive)
         _owned.difference_update(roots - alive)
         _owned.update(children)
+        browser_recovery.publish(_owned)
         if journey is not None:
             journey.update(children)
             return set(journey)
@@ -155,6 +182,8 @@ def snapshot(journey=None):
 
 def log_memory(run_id, case, phase):
     """Optional diagnostics. Never emit process arguments, URLs or credentials."""
+    from Framework.Utilities import CommonUtil
+
     try:
         rows = []
         for proc in sorted(_live(snapshot()) | {psutil.Process()}, key=lambda p: p.pid):
@@ -188,16 +217,6 @@ def log_memory(run_id, case, phase):
         CommonUtil.ExecLog("browser cleanup", f"Memory sample unavailable: {error}", 2)
 
 
-def _wait(processes, seconds):
-    # Don't reap children out from under asyncio or Selenium's Popen.
-    deadline = time.monotonic() + seconds
-    while processes := _live(processes):
-        if time.monotonic() >= deadline:
-            break
-        time.sleep(0.05)
-    return processes
-
-
 def stop_remaining():
     """Run boundary only. Individual action timeouts must never sweep the node."""
     _stop(snapshot(), scan=False)
@@ -227,29 +246,19 @@ def _stop(processes, *, scan=True):
             processes.update(proc.children(recursive=True))
         except psutil.NoSuchProcess:
             pass
-    alive = _wait(processes, 0.5)
-    for method in ("terminate", "kill"):
-        if not alive:
-            break
-        CommonUtil.ExecLog(
-            "browser cleanup",
-            f"{method} remaining browser PIDs {sorted(p.pid for p in alive)}",
-            2,
-        )
-        for proc in alive:
-            try:
-                getattr(proc, method)()
-            except psutil.NoSuchProcess:
-                pass
-            except psutil.AccessDenied:
-                CommonUtil.ExecLog(
-                    "browser cleanup", f"Access denied for PID {proc.pid}", 3
-                )
-        alive = _wait(alive, 2)
+
+    def log(message, level):
+        from Framework.Utilities import CommonUtil
+
+        CommonUtil.ExecLog("browser cleanup", message, level)
+
+    # Do not acquire framework logging locks while recovering a stuck worker.
+    alive = browser_recovery.stop(processes, log=None if _restarting.is_set() else log)
     with _lock:
         _roots.difference_update(processes - alive)
         _owned.difference_update(processes - alive)
         _owned.update(alive)
+        browser_recovery.publish(_owned)
         return not alive
 
 

@@ -1,0 +1,294 @@
+"""Crash recovery for local browser processes. Also runs outside the Node interpreter.
+
+Only the Node writes its private manifest. The detached watcher and the next
+Node startup can both recover it, serializing on the abandoned file itself.
+This module must work without importing ZeuZ, Selenium or Playwright.
+"""
+
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import select
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+import psutil
+
+
+_LOG = logging.getLogger(__name__)
+_guard = None
+_manifest = None
+_DUMPS = Path(__file__).resolve().parents[2] / "AutomationLog" / "watchdog"
+
+
+def _directory():
+    # Never apply a manifest from a different host, PID namespace or checkout.
+    scope = [os.uname().nodename, str(Path(__file__).resolve())]
+    if sys.platform.startswith("linux"):
+        scope += [
+            os.readlink("/proc/self/ns/pid"),
+            Path("/proc/sys/kernel/random/boot_id").read_text(),
+        ]
+    key = hashlib.sha256(repr(scope).encode()).hexdigest()[:24]
+    return Path.home() / ".zeuz" / "browser-recovery" / key
+
+
+def _identity(proc):
+    return [proc.pid, proc.create_time()]
+
+
+def _resolve(identity, *, owner=False):
+    pid, created = identity
+    if (
+        type(pid) is not int
+        or pid < (1 if owner else 2)
+        or not isinstance(created, (int, float))
+    ):
+        raise ValueError("Invalid browser process identity")
+    try:
+        proc = psutil.Process(pid)
+        if proc.create_time() != created or proc.status() == psutil.STATUS_ZOMBIE:
+            return None
+        if proc.uids().real != os.getuid():
+            raise PermissionError("Process owner changed")
+        return proc
+    except psutil.NoSuchProcess:
+        return None
+
+
+def _members(record, *, expand=True):
+    # Descendants may have been reparented, including after a driver crash.
+    members = set()
+    for identity in record["members"]:
+        proc = _resolve(identity)
+        if proc is not None:
+            members.add(proc)
+    if not expand:
+        return members
+    pids = {p.pid for p in members}
+    for proc in list(members):
+        try:
+            if proc.ppid() in pids:
+                continue
+            members.update(
+                p for p in proc.children(recursive=True) if p.uids().real == os.getuid()
+            )
+        except psutil.NoSuchProcess:
+            pass
+    return members
+
+
+def sample(processes):
+    """No command lines, URLs, environment variables or browser content."""
+    result = {"unix_time": time.time(), "browser_rss_bytes": {}}
+    try:
+        result["available_bytes"] = psutil.virtual_memory().available
+        result["load_average"] = psutil.getloadavg()
+        for proc in processes:
+            try:
+                if proc.is_running():
+                    result["browser_rss_bytes"][proc.pid] = proc.memory_info().rss
+            except psutil.Error:
+                continue
+        if sys.platform.startswith("linux"):
+            result["memory_pressure"] = (
+                Path("/proc/pressure/memory").read_text().strip()
+            )
+    except (OSError, psutil.Error):
+        pass
+    return result
+
+
+def stall_sample():
+    try:
+        if _manifest and _manifest.exists():
+            return sample(_members(json.loads(_manifest.read_text())))
+    except (ValueError, OSError, psutil.Error):
+        pass
+    return sample([])
+
+
+def live(processes):
+    alive = set()
+    for proc in processes:
+        try:
+            if proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE:
+                alive.add(proc)
+        except psutil.NoSuchProcess:
+            pass
+    return alive
+
+
+def _wait(processes, seconds):
+    # Don't reap children out from under asyncio or Selenium's Popen.
+    deadline = time.monotonic() + seconds
+    while processes := live(processes):
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    return processes
+
+
+def stop(processes, log=None):
+    """Signal only the given psutil identities and return unverified survivors."""
+    alive = _wait(processes, 0.5)
+    for method in ("terminate", "kill"):
+        if not alive:
+            break
+        if log:
+            log(f"{method} remaining browser PIDs {sorted(p.pid for p in alive)}", 2)
+        for proc in alive:
+            try:
+                getattr(proc, method)()
+            except psutil.NoSuchProcess:
+                pass
+            except psutil.AccessDenied:
+                if log:
+                    log(f"Access denied for PID {proc.pid}", 3)
+        alive = _wait(alive, 2)
+    return alive
+
+
+def _recover(path, last_sample=None):
+    import fcntl
+
+    try:
+        with path.open() as stream:
+            record = json.load(stream)
+            if _resolve(record["owner"], owner=True) is not None:
+                return True
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            # A live owner can atomically replace the file between open and
+            # the identity check. Never unlink or act on an older generation.
+            if not os.path.samestat(os.fstat(stream.fileno()), path.stat()):
+                return _recover(path, last_sample)
+            members = _members(record)
+            report = dict(
+                owner=record["owner"],
+                last_sample=last_sample,
+                at_recovery=sample(members),
+            )
+            report["survivors"] = sorted(p.pid for p in stop(members))
+            if not report["survivors"]:
+                path.unlink()
+            try:
+                _DUMPS.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    dir=_DUMPS,
+                    delete=False,
+                    prefix=f"recovery_pid{record['owner'][0]}_",
+                    suffix=".tmp",
+                ) as out:
+                    json.dump(report, out)
+                Path(out.name).replace(Path(out.name).with_suffix(".json"))
+            except OSError:
+                _LOG.exception("Could not save browser recovery diagnostics")
+            return not report["survivors"]
+    except FileNotFoundError:
+        return not path.exists()
+    except (OSError, ValueError, TypeError, KeyError, psutil.Error):
+        _LOG.exception("Could not verify browser ownership in %s", path)
+        return False
+
+
+def start(directory=None):
+    """Called once before accepting work. Never adopt a live sibling's sessions."""
+    global _manifest
+    if os.name != "posix":
+        return
+    directory = directory or _directory()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = directory.lstat()
+    if directory.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise PermissionError("Browser ownership directory must be private")
+    for path in directory.glob("owner-*.json"):
+        try:
+            if (
+                path.is_symlink()
+                or not path.is_file()
+                or path.stat().st_uid != os.getuid()
+            ):
+                continue
+        except FileNotFoundError:
+            continue
+        if not _recover(path):
+            _LOG.warning("Browser recovery incomplete for %s", path)
+    _manifest = directory / f"owner-{os.getpid()}-{uuid.uuid4().hex}.json"
+
+
+def publish(processes):
+    # Storage failures must not prevent the in-process cleanup from running.
+    try:
+        _publish(processes)
+    except (OSError, psutil.Error):
+        _LOG.exception("Could not update the browser crash watcher")
+
+
+def _publish(processes):
+    """Called under browser_processes._lock after changing the ownership set."""
+    global _guard
+    if _manifest is None:
+        return
+    if not processes:
+        _manifest.unlink(missing_ok=True)
+        return
+    record = dict(
+        owner=_identity(psutil.Process()), members=[_identity(p) for p in processes]
+    )
+    tmp = _manifest.with_suffix(".tmp")
+    tmp.write_text(json.dumps(record))
+    tmp.replace(_manifest)
+    if _guard is None or _guard.poll() is not None:
+        _guard = subprocess.Popen(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                str(_manifest),
+                str(_DUMPS),
+                str(os.getpid()),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+
+def guard_pid():
+    return _guard.pid if _guard is not None and _guard.poll() is None else None
+
+
+def _watch(path, parent_pid):
+    # Only the Node holds the write end. The separate session survives a
+    # terminal hangup, SIGKILL to the Node, or faulthandler's immediate exit.
+    last_sample = None
+    while True:
+        try:
+            last_sample = sample(_members(json.loads(path.read_text()), expand=False))
+        except (OSError, ValueError, psutil.Error):
+            last_sample = None
+        # A forked worker may have inherited a copy of the pipe. Check the
+        # parent as well, so that worker cannot keep a dead Node's watcher idle.
+        if os.getppid() != parent_pid or select.select([sys.stdin], [], [], 15)[0]:
+            break
+    # The pipe can close slightly before the kernel marks the Node dead.
+    try:
+        owner = json.loads(path.read_text())["owner"]
+        for _ in range(40):
+            if _resolve(owner, owner=True) is None:
+                break
+            time.sleep(0.05)
+    except FileNotFoundError:
+        return True
+    return _recover(path, last_sample)
+
+
+if __name__ == "__main__":
+    _DUMPS = Path(sys.argv[2])
+    sys.exit(0 if _watch(Path(sys.argv[1]), int(sys.argv[3])) else 1)

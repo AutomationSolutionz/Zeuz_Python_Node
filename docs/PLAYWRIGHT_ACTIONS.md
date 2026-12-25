@@ -160,6 +160,39 @@ stays under its original owner's control. If cleanup fails, the node logs
 `Browser cleanup failed` and withholds the normal completion report. The
 existing watchdog can report the interrupted test as blocked.
 
+### Crash recovery on Linux and macOS
+
+The Node CLI starts one separate Python watcher when it registers its first
+local browser process, including a driver, Playwright transport or Xvfb.
+The watcher stays idle between runs. The Node stores PID and creation time
+for the owner and tracked processes in a private directory under
+`~/.zeuz/browser-recovery/`. Keep this directory writable by the Node user.
+Each installation has its own scope and each running Node has its own file.
+
+A normal watchdog restart blocks new launches and allows up to 15 seconds
+to verify cleanup. If verification fails, the Node exits with status 1.
+Use a service supervisor to relaunch it in that case. The Linux native
+freeze timer also exits immediately after dumping stacks. On owner death
+the separate watcher checks ownership, allows a short grace period, sends
+SIGTERM, and escalates to SIGKILL for surviving processes. The next startup
+retries abandoned records, including when the watcher died with the Node.
+Live owners and reused PIDs are skipped. A process that escaped before it
+or its ancestor could be registered may require operator investigation.
+
+Ordinary stall dumps include a `resources` line. For an abandoned browser
+record, inspect `AutomationLog/watchdog/recovery_pid*.json` for the latest
+available 15-second sample, recovery-time sample and surviving PIDs. Samples
+include available memory, host load averages, per-PID RSS in bytes and
+Linux memory pressure when available. An empty survivor list means every
+identified process exited or became a zombie. These files omit command
+lines, URLs and environment variables.
+
+Run `python -m pytest -q tests/test_browser_recovery.py` with the local
+Chrome pair described below. Linux tests also use Xvfb when installed and
+shorten the native timer to one second in a disposable subprocess.
+
+### Run diagnostics
+
 To diagnose memory pressure, set `zeuz_browser_memory=true` for a diagnostic
 run. Look for `BROWSER_MEMORY` JSON records in the node log. Sampling is off
 by default. Each record includes the RunID, case, phase and one row per

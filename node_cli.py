@@ -164,10 +164,15 @@ device_dict: dict[str, Any] = {}
 
 
 def kill_child_processes():
+    from Framework.Utilities import browser_recovery
+
     try:
         parent = psutil.Process()
         children = parent.children(recursive=True)
+        guard = browser_recovery.guard_pid()
         for child in children:
+            if child.pid == guard:
+                continue
             try:
                 child.kill()
             except psutil.NoSuchProcess:
@@ -200,7 +205,11 @@ def restart_node_process():
         print(Fore.RED + f"[health] Could not restart ZeuZ Node automatically: {e!r}")
         print(Fore.RED + "[health] Please restart ZeuZ Node manually.")
         return
-    kill_child_processes()  # browsers, drivers and Xvfb of this run, like on quit
+    from Framework.Utilities import browser_processes
+
+    if not browser_processes.prepare_restart(stop_children=kill_child_processes):
+        print("[watchdog] Browser exit unverified. Leaving recovery to the external watcher.", flush=True)
+        os._exit(1)
     sys.stdout.flush()
     sys.stderr.flush()
     cwd = os.getcwd()
@@ -208,16 +217,10 @@ def restart_node_process():
         os.chdir(node_bootstrap.STARTUP_CWD)
         os.execve(sys.executable, argv, node_bootstrap.STARTUP_ENV)
     except Exception as e:
+        browser_processes.restart_failed()
         os.chdir(cwd)
         print(Fore.RED + f"[health] Could not restart ZeuZ Node automatically: {e}")
         print(Fore.RED + "[health] Please restart ZeuZ Node manually.")
-
-
-def _kill_child_processes_briefly(seconds=15):
-    """kill_child_processes(), but never wait on it for longer than `seconds`."""
-    worker = threading.Thread(target=kill_child_processes, name="zeuz_kill_children", daemon=True)
-    worker.start()
-    worker.join(seconds)
 
 
 def on_test_case_stuck(stall):
@@ -242,8 +245,6 @@ def on_test_case_stuck(stall):
         return
     print(Fore.YELLOW + "[watchdog] Restarting ZeuZ Node to recover...")
     sys.stdout.flush()
-    # The run thread is stuck, so cleanup must not be able to hold this thread too.
-    _kill_child_processes_briefly()
     restart_node_process()
     # Only reached if the restart could not be done. Staying up would leave a
     # node that looks online and does nothing, so let whatever supervises the
@@ -1575,6 +1576,12 @@ async def main():
     colorama_init(autoreset=True)
 
     kill_old_process(Path.cwd().parent / "pid.txt")
+    from Framework.Utilities import browser_recovery
+
+    try:
+        browser_recovery.start()
+    except OSError as error:
+        print(f"[watchdog] External browser recovery unavailable: {error}")
     stale_xvfb = x11_utils.cleanup_orphaned_xvfb()
     if stale_xvfb:
         print(f"Stopped {len(stale_xvfb)} Xvfb display(s) left behind by a previous run of this node.")

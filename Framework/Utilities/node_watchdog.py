@@ -497,6 +497,12 @@ def _record_stall(current, quiet):
             _utc_text(),
         )
     )
+    try:
+        from Framework.Utilities import browser_recovery
+        header += "\nresources: " + json.dumps(browser_recovery.stall_sample())
+    except Exception:
+        # A failed process inspection must never prevent a thread dump.
+        pass
     dump_path = write_stack_dump(header)
     current["reason"] = reason
     current["stack_dump"] = dump_path

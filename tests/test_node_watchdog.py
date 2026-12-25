@@ -413,6 +413,10 @@ def test_the_dump_names_every_thread_and_where_it_is(clock):
 
     text = open(stall["stack_dump"]).read()
     assert RUN_ID in text and TC in text
+    line = next(line for line in text.splitlines() if line.startswith("resources: "))
+    resources = json.loads(line.removeprefix("resources: "))
+    assert "available_bytes" in resources
+    assert "browser_rss_bytes" in resources
     assert '"zeuz_stuck_example"' in text
     assert "stuck_in_here" in text
     assert "MainThread" in text
