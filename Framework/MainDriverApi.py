@@ -31,7 +31,7 @@ import pytz
 from threading import Timer
 from Framework.attachment_db import AttachmentDB, GlobalAttachment
 from Framework.Built_In_Automation import Shared_Resources
-from .Utilities import ConfigModule, FileUtilities as FL, CommonUtil, RequestFormatter, node_watchdog
+from .Utilities import ConfigModule, FileUtilities as FL, CommonUtil, RequestFormatter, node_watchdog, node_health, browser_processes
 from Framework.Built_In_Automation.Shared_Resources import (
     BuiltInFunctionSharedResources as shared,
 )
@@ -805,27 +805,82 @@ def zip_and_delete_tc_folder(
     FL.DeleteFolder(path)
 
 
-def cleanup_driver_instances():  # cleans up driver(selenium, appium) instances
-    try:  # if error happens. we don't care, main driver should not stop, pass in exception
-        import Framework.Built_In_Automation.Web.Selenium.BuiltInFunctions as Selenium
+class BrowserCleanupError(RuntimeError):
+    pass
+
+
+# DeployHandler serializes deliveries. The same RunID can span many deliveries.
+_retained_run_id = None
+
+
+def _sample_browser_memory(phase):
+    if str(shared.shared_variables.get("zeuz_browser_memory", "")).strip().lower() in CommonUtil.affirmative_words:
+        browser_processes.log_memory(_retained_run_id, CommonUtil.current_tc_no, phase)
+
+
+def cleanup_driver_instances(*, include_appium=True):
+    """Close both backends even after shared variables have been discarded."""
+    failures = []
+    try:
+        browser_processes.snapshot()
+    except Exception as error:
+        failures.append(f"process snapshot: {error}")
+
+    selenium = sys.modules.get("Framework.Built_In_Automation.Web.Selenium.BuiltInFunctions")
+    if selenium is not None:
         try:
-            Selenium.Tear_Down_Selenium()
-        except:
-            pass
-        if shared.Test_Shared_Variables("playwright_page"):
-            try:
-                from Framework.Built_In_Automation.Sequential_Actions import sequential_actions
-                from Framework.Built_In_Automation.Web.Playwright import BuiltInFunctions as Playwright
-                sequential_actions._run_action_with_timeout(Playwright.Tear_Down_Selenium, [])
-            except Exception:
-                pass
-        if shared.Test_Shared_Variables("appium_details"):
+            if selenium.close_all_sessions() != "passed":
+                failures.append("Selenium teardown")
+        except Exception as error:
+            failures.append(f"Selenium: {error}")
+
+    try:
+        actions = sys.modules.get("Framework.Built_In_Automation.Sequential_Actions.sequential_actions")
+        if actions is not None and not actions.close_playwright_sessions():
+            failures.append("Playwright teardown")
+    except Exception as error:
+        failures.append(f"Playwright: {error}")
+
+    try:
+        if not browser_processes.stop_remaining():
+            failures.append("browser processes still alive")
+    except Exception as error:
+        failures.append(f"process verification: {error}")
+
+    for key in ("common_driver", "selenium_driver", "playwright_page",
+                "zeuz_browser_backends", "zeuz_active_browser_backend"):
+        shared.Remove_From_Shared_Variables(key)
+    if CommonUtil.screen_capture_type == "web":
+        CommonUtil.screen_capture_driver = None
+
+    if include_appium and shared.Test_Shared_Variables("appium_details"):
+        try:
             import Framework.Built_In_Automation.Mobile.CrossPlatform.Appium.BuiltInFunctions as Appium
             driver = shared.Remove_From_Shared_Variables("appium_details")
             if driver not in failed_tag_list:
                 Appium.teardown_appium()
-    except:
-        pass
+        except Exception as error:
+            CommonUtil.ExecLog(MODULE_NAME, f"Appium cleanup failed: {error}", 2)
+
+    if browser_processes.journey_cleanup_failed.is_set():
+        browser_processes.journey_cleanup_failed.clear()
+        failures.append("performance journey teardown")
+
+    if failures:
+        message = "Browser cleanup failed: " + ", ".join(failures)
+        CommonUtil.ExecLog(MODULE_NAME, message, 3)
+        raise BrowserCleanupError(message)
+
+
+def finish_browser_run():
+    """Also used on CANCEL/DONE if the last selected case was never delivered."""
+    global _retained_run_id
+    if _retained_run_id is not None:
+        cleanup_driver_instances(include_appium=_auto_teardown_at_run_end())
+        if node_health.stuck_threads():
+            raise BrowserCleanupError("Timed-out workers still active. Withholding the completion report.")
+        _sample_browser_memory("run_end")
+        _retained_run_id = None
 
 
 def _normalize_auto_teardown_mode(value):
@@ -860,7 +915,9 @@ def _payload_contains_selected_test_case(run_id_info, index):
         for tc in run_id_info.get("test_cases", [])
     ]
     if not selected_test_cases or not current_test_cases:
-        return True
+        # A remote delivery may be one of many. Without a selection list,
+        # DONE/CANCEL or a RunID change is the authoritative boundary.
+        return str(run_id_info.get("runtime_settings", {}).get("local_run")).lower() == "true"
     return selected_test_cases[index] in current_test_cases
 
 
@@ -1192,10 +1249,6 @@ def run_test_case(
                 send_dom_variables()
         else:
             CommonUtil.Join_Thread_and_Return_Result("screenshot")
-            if _auto_teardown_after_test_case():
-                cleanup_driver_instances()
-            shared.Clean_Up_Shared_Variables(run_id)
-
             if ConfigModule.get_config_value("RunDefinition", "local_run") == "False":
                 zip_and_delete_tc_folder(
                     run_id,
@@ -1233,14 +1286,19 @@ def run_test_case(
         CommonUtil.CreateJsonReport(TCInfo=after_execution_dict)
         return "passed"
     finally:
+        _sample_browser_memory("test_end")
         # Capture lifetime is per test, even when the browser/login is retained.
         Playwright = sys.modules.get("Framework.Built_In_Automation.Web.Playwright.BuiltInFunctions")
-        if Playwright is not None:
+        if not CommonUtil.debug_status and _auto_teardown_after_test_case():
+            cleanup_driver_instances()
+        elif Playwright is not None:
             try:
                 from Framework.Built_In_Automation.Sequential_Actions import sequential_actions
                 sequential_actions._run_action_with_timeout(Playwright.cleanup_network_captures, [])
             except Exception:
                 CommonUtil.ExecLog(sModuleInfo, "Unable to clean up Playwright network capture", 2)
+        if not CommonUtil.debug_status:
+            shared.Clean_Up_Shared_Variables(run_id)
 
 
 def send_dom_variables():
@@ -1928,6 +1986,8 @@ def download_attachments(testcase_info):
 
 # main function
 def main(device_dict, all_run_id_info):
+    global _retained_run_id
+    cleanup_needed = True
     try:
         # get module info
         sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
@@ -1955,6 +2015,12 @@ def main(device_dict, all_run_id_info):
         for run_id_info in all_run_id_info:
             run_id_info["base_path"] = ConfigModule.get_config_value("Advanced Options", "_file_upload_path")
             run_id = run_id_info["run_id"]
+            if _retained_run_id is not None and _retained_run_id != run_id:
+                finish_browser_run()
+            first_delivery = _retained_run_id is None
+            if not run_id.lower().startswith("debug"):
+                _retained_run_id = run_id
+            final_payload = _payload_contains_selected_test_case(run_id_info, -1)
             server_version = run_id_info["server_version"]
 
             CommonUtil.ExecLog(
@@ -2071,8 +2137,17 @@ def main(device_dict, all_run_id_info):
             if not shared.Test_Shared_Variables("zeuz_auto_teardown"):
                 shared.Set_Shared_Variables("zeuz_auto_teardown", "on")
             CommonUtil.global_var["zeuz_auto_teardown"] = run_id
+            CommonUtil.global_var["zeuz_browser_memory"] = run_id
+            CommonUtil.global_var["zeuz_collect_browser_log"] = run_id
+            if not _auto_teardown_after_test_case():
+                # Keep the backend selection and live handles together across
+                # Clean_Up_Shared_Variables, including cases in one delivery.
+                for key in ("dependency", "zeuz_browser_driver", "selenium_driver",
+                            "playwright_page", "common_driver", "zeuz_browser_backends",
+                            "zeuz_active_browser_backend"):
+                    CommonUtil.global_var[key] = run_id
 
-            if not CommonUtil.debug_status and _auto_teardown_at_run_start() and _payload_contains_selected_test_case(run_id_info, 0):
+            if not CommonUtil.debug_status and _auto_teardown_at_run_start() and first_delivery:
                 cleanup_driver_instances()
 
             if not shared.Test_Shared_Variables("zeuz_collect_browser_log"):
@@ -2264,6 +2339,13 @@ def main(device_dict, all_run_id_info):
                         cnt += 1
                     CommonUtil.tc_index += 1
 
+                # The server can finalize a RunID as soon as it receives this
+                # report. Preserve login across intermediate deliveries only.
+                final_session = (final_payload and session_cnt == len(all_sessions))
+                cancelled = CommonUtil.run_cancel == CANCELLED_TAG
+                if final_session or cancelled:
+                    finish_browser_run()
+
                 # calculate elapsed time of runid
                 sTestSetEndTime = datetime.fromtimestamp(time.time(), tz=pytz.UTC).strftime("%Y-%m-%d %H:%M:%S")
                 TestSetEndTime = time.time()
@@ -2272,7 +2354,7 @@ def main(device_dict, all_run_id_info):
                 TestSetDuration = CommonUtil.FormatSeconds(TimeInSec)
 
                 after_execution_dict = {
-                    "status": "Complete",
+                    "status": CANCELLED_TAG if cancelled else COMPLETE_TAG if final_session else PROGRESS_TAG,
                     "teststarttime": datetime.fromtimestamp(TestSetStartTime, tz=pytz.UTC).strftime("%Y-%m-%d %H:%M:%S"),
                     "testendtime": sTestSetEndTime,
                     "duration": TestSetDuration
@@ -2289,8 +2371,8 @@ def main(device_dict, all_run_id_info):
                 session_cnt += 1
                 CommonUtil.ExecLog(sModuleInfo, "Execution time = %s sec" % round(TimeDiff, 3), 5)
 
-            if not CommonUtil.debug_status and _auto_teardown_at_run_end() and _payload_contains_selected_test_case(run_id_info, -1):
-                cleanup_driver_instances()
+                if cancelled:
+                    break
 
             ConfigModule.add_config_value("sectionOne", "sTestStepExecLogId", "MainDriver", temp_ini_file)
 
@@ -2328,10 +2410,18 @@ def main(device_dict, all_run_id_info):
                 with node_watchdog.allow_quiet("waiting for a key press", None):
                     input("[Local run] Press any key to finish")
 
+        cleanup_needed = False
         return "pass"
-    except:
+    except BrowserCleanupError:
+        # The cleanup attempt already ran both backends and verified survivors.
+        cleanup_needed = False
+        raise
+    except Exception:
         CommonUtil.debug_code_error(sys.exc_info())
         return None
+    finally:
+        if cleanup_needed:
+            finish_browser_run()
 
 
 

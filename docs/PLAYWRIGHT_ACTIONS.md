@@ -2,6 +2,13 @@
 
 Set the runtime shared variable `zeuz_browser_driver` to `playwright` to run existing `selenium action` rows with Playwright, or use `playwright action` directly. Without that value, Selenium routing is unchanged. `open electron app` and `accessibility test` remain Selenium-owned.
 
+## Browser ownership and cleanup
+
+- `tear down browser` and `teardown` with no driver ID close all Selenium and Playwright sessions on the current browser worker. Use the optional `browser driver` row with `selenium` or `playwright` to limit cleanup to one backend.
+- For a named `driver id` or `driver tag`, switch and teardown check the live sessions even after shared variables are cleared. A missing ID fails. If both backends use the same ID, specify `browser driver` to select one.
+- Closing a background session preserves the active browser. Closing the last session of one backend restores the other backend when available.
+- Cleanup attempts every selected session and reports failures. Repeating an unscoped teardown with no browsers open succeeds.
+
 ## Supported actions
 
 The Playwright declaration set contains exactly these 55 Selenium-compatible actions:
@@ -102,10 +109,21 @@ individually and ignored. This includes the pictured
 `profile.default_content_setting_values.redirects` preference. Ordinary browser
 redirects continue normally. Chromium preferences and WebDriver logging preferences
 are reported as unsupported on Firefox/WebKit. Raw WebDriver logging requires a
-working Selenium compatibility bridge. The existing `capture network log` action
-uses its Playwright implementation and drains an enabled WebDriver performance
-buffer at start/stop, matching Selenium's capture boundaries. Raw logging outside
-those captures retains WebDriver's buffer until `get_log(...)` reads it.
+working Selenium compatibility bridge.
+
+ZeuZ drains the bridge's browser console queue and any enabled performance queue
+at step boundaries, including failed steps. During long loops it also checks the
+active bridge after actions, at most once every two seconds. This works with
+`zeuz_auto_teardown=False` and keeps the same browser and login. Set
+`zeuz_collect_browser_log=False` to suppress console output in the test report.
+
+Each bridge keeps unread entries in private, compressed temporary files. Raw
+`get_log("browser")` and `get_log("performance")` calls return the saved and live
+entries in order, then release the corresponding file. The Playwright
+`capture network log` action clears the performance queue at start and stop as
+before. Closing the bridge releases all remaining files. Allow temporary disk
+space for unread logs. Read large queues regularly if you use raw WebDriver
+logging, since each call returns a list of entries in memory.
 
 Extension sideloading on branded Chrome/Edge is logged and ignored. The installer
 exposes bundled Firefox and WebKit. Branded Chrome and Edge continue through their
@@ -116,6 +134,108 @@ existing installers.
 Playwright-launched Chrome and Edge expose a Selenium CDP bridge as the existing `selenium_driver` shared/global variable. Existing `execute python code` rows such as `selenium_driver.execute_script(...)` therefore control the same browser without test-data changes. The bridge is selected with its Playwright driver ID and detached during Playwright teardown; it does not own or close the browser.
 
 This bridge is unavailable for Firefox and WebKit because Selenium's debugger attachment is Chromium-only. Commands that ChromeDriver itself does not support for debugger-attached sessions remain unsupported.
+
+## Browser lifetime and memory checks
+
+For automated runs, `zeuz_auto_teardown=on` closes browsers after each test.
+`False`, `off`, `on_run_end` and `on_run_start_and_end` allow reuse across
+test cases and deliveries of the same RunID. All modes close the browsers
+before the final report. Interactive debug sessions retain their existing
+cleanup controls.
+
+When the server omits the selected test cases or sends an empty list, the
+node keeps the RunID in progress until a final selection, DONE, CANCEL or a
+different RunID arrives. A local run can finish without this metadata.
+
+Each concurrent performance journey owns its browser sessions. Driver IDs
+can repeat in different journeys. An action deadline can interrupt only the
+local browser identified by that action. An application-level `TimeoutError`
+fails the action without interrupting retained browsers. If a timed-out worker
+is still running at the run boundary, the node withholds completion.
+
+The node closes Selenium sessions and Playwright's Selenium bridges, contexts,
+browsers and runtime. It checks its own browser, driver and Xvfb process trees
+and terminates survivors. A browser attached through an external CDP endpoint
+stays under its original owner's control. If cleanup fails, the node logs
+`Browser cleanup failed` and withholds the normal completion report. The
+existing watchdog can report the interrupted test as blocked.
+
+### Crash recovery on Linux and macOS
+
+The Node CLI starts one separate Python watcher when it registers its first
+local browser process, including a driver, Playwright transport or Xvfb.
+The watcher stays idle between runs. The Node stores PID and creation time
+for the owner and tracked processes in a private directory under
+`~/.zeuz/browser-recovery/`. Keep this directory writable by the Node user.
+Each installation has its own scope and each running Node has its own file.
+
+A normal watchdog restart blocks new launches and allows up to 15 seconds
+for in-flight launches to register and cleanup to finish. If verification fails, the Node exits with status 1.
+Use a service supervisor to relaunch it in that case. The Linux native
+freeze timer also exits immediately after dumping stacks. On owner death
+the separate watcher checks ownership, allows a short grace period, sends
+SIGTERM, and escalates to SIGKILL for surviving processes. The next startup
+retries abandoned records, including when the watcher died with the Node.
+Each interpreter gets a fresh random identifier, even when a restart preserves
+the PID. Local ChromeDriver and Playwright browser launches pass it to their
+children through `ZEUZ_BROWSER_OWNER`. The watcher records descendants
+independently. During recovery and final verification, the Node also checks
+same-user browser processes for the exact identifier. A browser that loses its
+identifier before observation, or blocks process inspection, may still require
+operator investigation. The Node never tags a remote CDP browser.
+
+Ordinary stall dumps include a `resources` line. For an abandoned browser
+record, inspect `AutomationLog/watchdog/recovery_pid*.json` for the latest
+available two-second sample, recovery-time sample and surviving PIDs. Samples
+include available memory, host load averages, per-PID RSS in bytes and
+Linux memory pressure when available. An empty survivor list means every
+identified process exited or became a zombie. These files omit command
+lines, URLs and environment variables.
+
+Run `python -m pytest -q tests/test_browser_recovery.py` with the local
+Chrome pair described below. Linux tests also use Xvfb when installed and
+shorten the native timer to one second in a disposable subprocess.
+
+### Reuse and logging
+
+In parallel journeys, Python actions keep their own globals for saved functions,
+classes and browser objects. Plain data assignments remain shared. A Selenium
+session whose quit failed can be targeted for another teardown, but cannot be
+switched to or reused. Retry teardown before opening that ID again.
+
+The Node preserves `zeuz_collect_browser_log=False` across cases in one RunID.
+WebDriver diagnostic reads wait at most two seconds per poll, with a shorter
+budget near an action deadline. A stalled poll emits a warning. Its late records
+remain available to the raw log reader while the session is open.
+
+### Run diagnostics
+
+To diagnose memory pressure, set `zeuz_browser_memory=true` for a diagnostic
+run. Look for `BROWSER_MEMORY` JSON records in the node log. Sampling is off
+by default. Each record includes the RunID, case, phase and one row per
+process, including the node's Python process.
+
+- `test_end` samples memory before automatic teardown. Check for steadily
+  growing renderer counts, repeated browser launches, or growth in one PID
+  across similar tests. Record the peak while runs overlap as well.
+- `run_end` samples after verified cleanup. Only the Python node should
+  remain in that sample. Compare it with the next run's baseline.
+- On Linux, sum `pss_mib` across distinct PIDs when available. Proportional
+  set size divides shared pages among processes. Summing `rss_mib` counts
+  shared pages repeatedly. A process viewer can also show the same process's
+  memory on multiple thread rows. Virtual address space does not measure RAM.
+
+For parallel deployments, increase concurrency gradually while monitoring
+host `MemAvailable` and checking kernel OOM logs. Closing completed sessions
+cannot reduce the working set of browsers that are still running. If the
+active workload alone exhausts RAM, reduce concurrent runs or spread them
+across hosts. Close unused tabs and use per-test teardown where login reuse
+is unnecessary.
+
+To run the offline lifecycle tests, set `CHROME_BIN` to a local Chrome for
+Testing executable and put the matching `chromedriver` on `PATH`. Run
+`python -m pytest -q tests/test_browser_cleanup.py` with permission to inspect
+child processes. The real-browser cases use local pages and synthetic cookies.
 
 ## Network capture: Firefox/WebKit memory retention and OOM
 
