@@ -170,18 +170,23 @@ for the owner and tracked processes in a private directory under
 Each installation has its own scope and each running Node has its own file.
 
 A normal watchdog restart blocks new launches and allows up to 15 seconds
-to verify cleanup. If verification fails, the Node exits with status 1.
+for in-flight launches to register and cleanup to finish. If verification fails, the Node exits with status 1.
 Use a service supervisor to relaunch it in that case. The Linux native
 freeze timer also exits immediately after dumping stacks. On owner death
 the separate watcher checks ownership, allows a short grace period, sends
 SIGTERM, and escalates to SIGKILL for surviving processes. The next startup
 retries abandoned records, including when the watcher died with the Node.
-Live owners and reused PIDs are skipped. A process that escaped before it
-or its ancestor could be registered may require operator investigation.
+Each interpreter gets a fresh random identifier, even when a restart preserves
+the PID. Local ChromeDriver and Playwright browser launches pass it to their
+children through `ZEUZ_BROWSER_OWNER`. The watcher records descendants
+independently. During recovery and final verification, the Node also checks
+same-user browser processes for the exact identifier. A browser that loses its
+identifier before observation, or blocks process inspection, may still require
+operator investigation. The Node never tags a remote CDP browser.
 
 Ordinary stall dumps include a `resources` line. For an abandoned browser
 record, inspect `AutomationLog/watchdog/recovery_pid*.json` for the latest
-available 15-second sample, recovery-time sample and surviving PIDs. Samples
+available two-second sample, recovery-time sample and surviving PIDs. Samples
 include available memory, host load averages, per-PID RSS in bytes and
 Linux memory pressure when available. An empty survivor list means every
 identified process exited or became a zombie. These files omit command
@@ -190,6 +195,18 @@ lines, URLs and environment variables.
 Run `python -m pytest -q tests/test_browser_recovery.py` with the local
 Chrome pair described below. Linux tests also use Xvfb when installed and
 shorten the native timer to one second in a disposable subprocess.
+
+### Reuse and logging
+
+In parallel journeys, Python actions keep their own globals for saved functions,
+classes and browser objects. Plain data assignments remain shared. A Selenium
+session whose quit failed can be targeted for another teardown, but cannot be
+switched to or reused. Retry teardown before opening that ID again.
+
+The Node preserves `zeuz_collect_browser_log=False` across cases in one RunID.
+WebDriver diagnostic reads wait at most two seconds per poll, with a shorter
+budget near an action deadline. A stalled poll emits a warning. Its late records
+remain available to the raw log reader while the session is open.
 
 ### Run diagnostics
 

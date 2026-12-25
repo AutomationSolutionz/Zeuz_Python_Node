@@ -21,7 +21,7 @@ from Framework.Built_In_Automation.Shared_Resources import (
 from Framework.Built_In_Automation.Sequential_Actions.action_declarations.playwright import (
     declarations,
 )
-from Framework.Utilities import CommonUtil, ConfigModule, browser_processes
+from Framework.Utilities import CommonUtil, ConfigModule, browser_processes, browser_recovery
 from Framework.Utilities.CommonUtil import failed_tag_list
 from ..driver_logs import DriverLogs, performance_enabled
 
@@ -333,6 +333,9 @@ def flush_bridge_logs(write_console, *, force=False):
     for driver_id, state in _browser_state.playwright_details.items():
         logs = state.get("bridge_logs")
         if logs is not None and (force or driver_id == _browser_state.current_driver_id):
+            if browser_processes.action_cancelled():
+                return
+            browser_processes.using_browser(state.get("process"))
             logs.flush(write_console, _log, force=force)
 
 
@@ -477,6 +480,7 @@ def _set_chromium_notifications(context, page, value):
     return session
 
 
+@browser_processes.launch()
 def _launch(data_set):
     from playwright.sync_api import Error, sync_playwright
 
@@ -625,8 +629,9 @@ def _launch(data_set):
     _browser_state.playwright_details[driver_id] = state
     try:
         # Only the local transport owns subprocesses, never an external CDP host.
-        impl = getattr(_browser_state._playwright, "_impl_obj", None)
-        process = impl._connection._transport._proc if impl is not None else None
+        process = browser_processes.playwright_transport(_browser_state._playwright)
+        if process is None:
+            _log("Playwright transport unavailable. Using browser API cleanup only.", 2)
         transport = browser_processes.track(process)
         before = browser_processes.direct_children(transport)
         _open_session(state, browser_name, debugger, context_options, launch,
@@ -697,6 +702,8 @@ def _open_session(state, browser_name, debugger, context_options, launch,
             else:
                 launch["channel"] = "chrome"
         browser_processes.check_launch()
+        if browser_recovery.enabled():
+            launch["env"] = browser_recovery.browser_env(launch.get("env"))
         browser = state["browser"] = browser_type.launch(**launch)
         context = browser.new_context(
             **{key: value for key, value in context_options.items() if key != "timeout"}
@@ -1113,8 +1120,10 @@ def _type_text(element, value, delay=0):
                 commands.append(keyboard._impl_obj.insert_text(char))
         commands = [asyncio.create_task(command) for command in commands]
         # Reuse the action's call site; collecting a stack per key delays dispatch.
-        for command in commands:
-            command.__pw_stack_trace__ = asyncio.current_task().__pw_stack_trace__
+        stack = getattr(asyncio.current_task(), "__pw_stack_trace__", None)
+        if stack is not None:
+            for command in commands:
+                command.__pw_stack_trace__ = stack
         results = await asyncio.gather(*commands, return_exceptions=True)
         for result in results:
             if isinstance(result, BaseException):
@@ -1123,7 +1132,9 @@ def _type_text(element, value, delay=0):
     # Queue native events like ChromeDriver send_keys, without per-event round trips.
     # ponytail: sync/async bridge uses Playwright internals; replace when a public
     # batched-key API exists. Browser event-parity tests cover dependency upgrades.
-    keyboard._sync(keyboard._impl_obj._channel._connection.wrap_api_call(send_keys))
+    channel = getattr(keyboard._impl_obj, "_channel", None)
+    wrap = getattr(getattr(channel, "_connection", None), "wrap_api_call", None)
+    keyboard._sync(wrap(send_keys) if wrap else send_keys())
 
 
 def Enter_Text_In_Text_Box(data_set):

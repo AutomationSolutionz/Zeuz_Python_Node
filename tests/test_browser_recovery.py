@@ -150,17 +150,26 @@ else:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     pw = sync_playwright().start()
-    transport = pw._impl_obj._connection._transport._proc
+    transport = processes.playwright_transport(pw)
+    assert transport is not None
     processes.track(transport)
-    browser = pw.chromium.launch(executable_path=binary, args=[f"--remote-debugging-port={port}"])
+    browser = pw.chromium.launch(executable_path=binary, env=recovery.browser_env(), args=[f"--remote-debugging-port={port}"])
     processes.track(transport, include_children=True)
     page = browser.new_page()
     opts.debugger_address = f"127.0.0.1:{port}"
     driver = webdriver.Chrome(options=opts, service=service)
-processes.track_driver(driver)
+late = (folder / "late").exists()
+if not late:
+    processes.track_driver(driver)
 driver.get("data:text/html,<title>retained</title>")
 driver.execute_script("window.retained = 741")
-owned = processes.snapshot()
+# Simulate a crash between ChromeDriver starting Chrome and the session
+# constructor returning. Test-side observation must not publish to the registry.
+if late:
+    import psutil
+    owned = set(psutil.Process().children(recursive=True)) - {psutil.Process(recovery.guard_pid())}
+else:
+    owned = processes.snapshot()
 if (folder / "disable_guard").exists():
     recovery._guard.kill()
     recovery._guard.wait(timeout=5)
@@ -172,6 +181,10 @@ assert driver.title == "retained"
 assert driver.execute_script("return window.retained") == 741
 if backend == "playwright":
     assert page.title() == "retained"
+if late:
+    service.process.kill()
+    service.process.wait(3)
+    os._exit(1)
 if (folder / "restart").exists():
     assert processes.prepare_restart()
     assert not processes._live(owned)
@@ -197,6 +210,7 @@ assert processes.stop_remaining()
     "victim,mode",
     [
         ("selenium", "kill"),
+        ("selenium", "late"),
         ("playwright", "freeze" if sys.platform.startswith("linux") else "kill"),
         ("selenium", "startup"),
         ("playwright", "restart"),
@@ -217,6 +231,9 @@ def test_real_crash_spares_parallel_retained_browser(
             folder = tmp_path / backend
             folder.mkdir()
             if backend == victim and mode == "startup":
+                (folder / "disable_guard").touch()
+            if backend == victim and mode == "late":
+                (folder / "late").touch()
                 (folder / "disable_guard").touch()
             node = nodes[backend] = subprocess.Popen(
                 [
@@ -240,7 +257,16 @@ def test_real_crash_spares_parallel_retained_browser(
                 assert any(p.name() == "Xvfb" for p in owned[backend])
         assert owned[victim].isdisjoint(owned[sibling])
         dead = nodes[victim]
-        if mode == "restart":
+        if mode == "late":
+            (tmp_path / victim / "go").touch()
+            assert dead.wait(timeout=10) == 1
+            monkeypatch.setattr(recovery, "_manifest", None)
+            monkeypatch.setattr(recovery, "_DUMPS", tmp_path / victim)
+            assert any(
+                "chrom" in p.name().lower() for p in processes._live(owned[victim])
+            )
+            recovery.start(tmp_path / "owners")
+        elif mode == "restart":
             (tmp_path / victim / "restart").touch()
             (tmp_path / victim / "go").touch()
             assert dead.wait(timeout=20) == 0
@@ -284,3 +310,114 @@ def test_real_crash_spares_parallel_retained_browser(
                 node.wait()
         for members in owned.values():
             recovery.stop(processes._live(members))
+
+
+def test_transport_discovery_supports_both_layouts_and_unknown_versions():
+    from types import SimpleNamespace as Obj
+
+    transport = Obj(_proc=Obj(pid=321))
+    old = Obj(_impl_obj=Obj(_connection=Obj(_transport=transport)))
+    new = Obj(stop=Obj(__self__=Obj(_client=Obj(_transport=transport))))
+    assert processes.playwright_transport(old) is transport._proc
+    assert processes.playwright_transport(new) is transport._proc
+    assert processes.playwright_transport(Obj(_impl_obj=Obj(_connection=Obj()))) is None
+
+
+def test_restart_barrier_waits_for_launch_registration(monkeypatch):
+    restarting = threading.Event()
+    monkeypatch.setattr(processes, "_restarting", restarting)
+    checked = []
+    monkeypatch.setattr(
+        processes, "stop_remaining", lambda: checked.append("verified") or True
+    )
+    result = []
+    with processes.launch():
+        thread = threading.Thread(
+            target=lambda: result.append(processes.prepare_restart(3))
+        )
+        thread.start()
+        assert restarting.wait(2)
+        with pytest.raises(RuntimeError, match="restart"):
+            with processes.launch():
+                pytest.fail("a new launch crossed the restart barrier")
+        checked.append("registered")
+    thread.join(5)
+    assert result == [True] and checked == ["registered", "verified"]
+
+
+def test_execve_recovers_previous_generation_with_same_pid(tmp_path):
+    # A new interpreter must not mistake its own prior incarnation for a live sibling.
+    script = """
+from Framework.Utilities import browser_recovery as recovery
+from pathlib import Path
+import os, sys, subprocess, psutil
+folder = Path(sys.argv[1])
+recovery._DUMPS = folder / 'reports'
+recovery.start(folder / 'owners')
+if len(sys.argv) == 2:
+    child = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(20)'])
+    recovery.publish({psutil.Process(child.pid)})
+    print(os.getpid(), child.pid, flush=True)
+    os.execv(sys.executable, [sys.executable, '-c', (folder/'run.py').read_text(), str(folder), 'after'])
+print(os.getpid(), flush=True)
+"""
+    (tmp_path / "run.py").write_text(script)
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script, str(tmp_path)], stdout=subprocess.PIPE, text=True
+    )
+    before, pid = map(int, proc.stdout.readline().split())
+    child = psutil.Process(pid)
+    try:
+        assert int(proc.stdout.readline()) == before
+        assert proc.wait(timeout=8) == 0
+        assert not recovery.live({child})
+        assert not list((tmp_path / "owners").glob("owner-*.json"))
+    finally:
+        recovery.stop({child})
+        proc.kill()
+        proc.wait()
+
+
+def test_watcher_remembers_detached_child_of_exited_service(registry, monkeypatch):
+    monkeypatch.setattr(recovery, "_guard", None)
+    service = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys, subprocess, time
+sys.stdin.readline()
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(25)'])
+print(child.pid, flush=True)
+time.sleep(25)
+""",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    child = None
+    try:
+        recovery.publish({psutil.Process(service.pid)})
+        service.stdin.write("launch\n")
+        service.stdin.flush()
+        child = psutil.Process(int(service.stdout.readline()))
+        observed = recovery._manifest.with_suffix(".observed")
+        wait_for(
+            lambda: observed.exists()
+            and recovery._identity(child) in json.loads(observed.read_text())
+        )
+        service.kill()
+        service.wait(timeout=3)
+        assert child in recovery.remaining_members()
+        assert not recovery.stop(recovery.remaining_members())
+        assert not recovery.live({child})
+    finally:
+        service.kill()
+        service.wait()
+        if child:
+            recovery.stop({child})
+        recovery.publish(set())
+        if recovery._guard:
+            recovery._guard.stdin.close()
+            recovery._guard.wait(timeout=5)

@@ -8,6 +8,7 @@ driver. Never search the host by executable name, display number or port.
 import json
 import os
 import threading
+import time
 from contextlib import contextmanager
 
 import psutil
@@ -33,6 +34,7 @@ class Action:
     def __init__(self):
         self.cancelled = threading.Event()
         self.target = None
+        self.deadline = None
 
 
 @contextmanager
@@ -61,15 +63,48 @@ def action_cancelled():
 
 
 _restarting = threading.Event()
+_launches = threading.Condition()
+_in_flight = 0
+
+
+@contextmanager
+def launch():
+    """Reserve a launch through registration without serializing sibling launches."""
+    global _in_flight
+    with _launches:
+        check_launch()
+        _in_flight += 1
+    try:
+        yield
+    finally:
+        with _launches:
+            _in_flight -= 1
+            _launches.notify_all()
+
+
+def playwright_transport(playwright):
+    """Playwright moved its pipe from Connection to the context manager's client."""
+    manager = getattr(getattr(playwright, "stop", None), "__self__", None)
+    connection = getattr(getattr(playwright, "_impl_obj", None), "_connection", None)
+    for owner in (getattr(manager, "_client", None), connection):
+        process = getattr(getattr(owner, "_transport", None), "_proc", None)
+        if isinstance(getattr(process, "pid", None), int):
+            return process
+    # Never infer a transport from the Node's other children during parallel launches.
+    return None
 
 
 def prepare_restart(timeout=15, *, stop_children=None):
     """A frozen worker must not block watchdog recovery or allow another launch."""
-    _restarting.set()
+    with _launches:
+        _restarting.set()
     verified = threading.Event()
 
     def cleanup():
         try:
+            with _launches:
+                if not _launches.wait_for(lambda: _in_flight == 0, timeout):
+                    return
             if not stop_remaining():
                 return
             if stop_children is not None:
@@ -102,6 +137,14 @@ def using_browser(root):
     action = getattr(_local, "action", None)
     if action is not None:
         action.target = root
+
+
+def log_timeout():
+    """Leave room for the action to return even if the diagnostic read stalls."""
+    deadline = getattr(getattr(_local, "action", None), "deadline", None)
+    if deadline is None:
+        return 2.0
+    return max(0, min(2.0, (deadline - time.monotonic()) - 0.05))
 
 
 def direct_children(root):
@@ -144,8 +187,9 @@ def track(process, *, include_children=False, shared=False):
 class ChromeService(Service):
     """Register ChromeDriver before the new-session request can block."""
 
+    @launch()
     def start(self):
-        check_launch()
+        self.env = browser_recovery.browser_env(self.env)
         try:
             super().start()
         finally:
@@ -219,7 +263,8 @@ def log_memory(run_id, case, phase):
 
 def stop_remaining():
     """Run boundary only. Individual action timeouts must never sweep the node."""
-    _stop(snapshot(), scan=False)
+    observed = browser_recovery.remaining_members()
+    _stop(snapshot() | observed, scan=False)
     with _lock:
         return not _owned
 

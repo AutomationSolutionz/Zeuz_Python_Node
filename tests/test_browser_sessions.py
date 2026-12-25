@@ -179,3 +179,48 @@ def test_bridge_quit_failure_can_be_retried_without_switching_to_closed_page(bro
     assert sessions.teardown(target("web")) == "passed"
     assert bridge.quit.call_count == 2
     assert not pw._browser_state.playwright_details
+
+
+def test_failed_quit_is_retry_only_even_with_healthy_sibling(browsers):
+    se, values = browsers
+    bad, healthy = Mock(), Mock()
+    bad.quit.side_effect = [RuntimeError("disconnected"), None]
+    se.selenium_details.update(A={"driver": bad}, B={"driver": healthy})
+    se.current_driver_id, se.selenium_driver = "A", bad
+    assert sessions.teardown(target("A")) == "zeuz_failed"
+    assert se.get_driver() is values["common_driver"] is healthy
+    assert sessions.switch_browser(target("A")) == "zeuz_failed"
+    assert se.Switch_Browser(target("A")) == "zeuz_failed"
+    assert sessions.teardown(target("A")) == "passed"
+    assert bad.quit.call_count == 2 and not se.pending_quits()
+    assert se.get_driver() is healthy
+    healthy.quit.assert_not_called()
+
+
+def test_parallel_saved_functions_stay_with_their_browser(browsers):
+    from concurrent.futures import ThreadPoolExecutor
+    from Framework.Utilities import browser_processes as bp
+
+    _, shared = browsers
+    barrier = threading.Barrier(2)
+
+    def journey(index):
+        with bp.action_scope(bp.Action(), set()):
+            original, replacement = object(), object()
+            sa.sr.Set_Shared_Variables("selenium_driver", original)
+            with sa.sr.python_variables() as scope:
+                exec("def current_browser(): return selenium_driver\n"
+                     "retained = [selenium_driver]", scope)
+                scope[f"result_{index}"] = {"index": index}
+            barrier.wait(timeout=5)
+            assert "current_browser" not in shared and "retained" not in shared
+            assert shared[f"result_{1-index}"] == {"index": 1-index}
+            sa.sr.Set_Shared_Variables("selenium_driver", replacement)
+            with sa.sr.python_variables() as scope:
+                assert scope["current_browser"]() is replacement
+                assert scope["retained"][0] is original
+            sa.sr.clear_journey_variables()
+            assert not scope
+
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(journey, range(2)))

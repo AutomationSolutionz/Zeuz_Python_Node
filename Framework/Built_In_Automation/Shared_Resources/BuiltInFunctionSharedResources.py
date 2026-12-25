@@ -39,7 +39,11 @@ _browser_local = threading.local()
 
 
 def _variables_for(key):
-    if key in _BROWSER_KEYS and browser_processes.parallel():
+    if browser_processes.parallel():
+        if key in getattr(_browser_local, "private", {}):
+            return _browser_local.private
+        if key not in _BROWSER_KEYS:
+            return shared_variables
         if not hasattr(_browser_local, "values"):
             _browser_local.values = {}
         return _browser_local.values
@@ -1447,26 +1451,58 @@ def Clean_Up_Shared_Variables(run_id):
         return CommonUtil.Exception_Handler(sys.exc_info())
 
 
+def _plain_data(value, seen=None):
+    """Share ordinary results, never functions, browser aliases or their containers."""
+    if type(value) in (str, bytes, int, float, bool, type(None)):
+        return True
+    if type(value) not in (list, tuple, dict, set, frozenset):
+        return False
+    if seen is None:
+        seen = set()
+    if id(value) in seen:
+        return True
+    seen.add(id(value))
+    if type(value) is dict and not all(_plain_data(k, seen) for k in value):
+        return False
+    items = value.values() if type(value) is dict else value
+    return all(_plain_data(item, seen) for item in items)
+
+
+def clear_journey_variables():
+    # Break function -> globals -> function cycles as soon as this worker retires.
+    getattr(_browser_local, "namespace", {}).clear()
+    _browser_local.__dict__.clear()
+
+
 @contextmanager
 def python_variables():
-    """Provide exec with the calling journey's handles and persist its writes."""
-    values = Shared_Variable_Export()
-    if values is shared_variables:
-        yield values
+    """Functions retain their globals dict. Refresh that same dict on each action."""
+    if not browser_processes.parallel():
+        yield shared_variables
         return
 
-    # Python requires a dict for globals. Only merge assignments made here,
-    # so unchanged keys cannot overwrite another concurrent action's updates.
+    values = _browser_local.__dict__.setdefault("namespace", {})
+    private = _browser_local.__dict__.setdefault("private", {})
+    values.clear()
+    values.update(Shared_Variable_Export())
     before = values.copy()
     try:
         yield values
     finally:
         for key in before.keys() - values.keys():
+            if key in private:
+                del private[key]
+                continue
             target = _variables_for(key)
             if target.get(key) is before[key]:
                 target.pop(key, None)
         for key, value in values.items():
-            if key not in before or value is not before[key]:
+            if key in before and value is before[key]:
+                continue
+            if key not in _BROWSER_KEYS and not _plain_data(value):
+                private[key] = value
+            else:
+                private.pop(key, None)
                 _variables_for(key)[key] = value
 
 
@@ -1476,6 +1512,7 @@ def Shared_Variable_Export():
         values = shared_variables.copy()
         for key in _BROWSER_KEYS:
             values.pop(key, None)
+        values.update(getattr(_browser_local, "private", {}))
         values.update(_variables_for("selenium_driver"))
         return values
     return shared_variables

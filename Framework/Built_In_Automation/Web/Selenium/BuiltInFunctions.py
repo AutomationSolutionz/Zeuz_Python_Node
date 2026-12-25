@@ -247,6 +247,14 @@ def _session():
     return _parallel.session
 
 
+def pending_quits(session=None):
+    """Only explicit retries and final cleanup can see these failed sessions."""
+    session = session or _session()
+    if not hasattr(session, "_pending_quits"):
+        session._pending_quits = {}
+    return session._pending_quits
+
+
 def _active_driver():
     session = _session()
     detail = session.selenium_details.get(session.current_driver_id, {})
@@ -480,6 +488,7 @@ def start_appium_server():
 
 
 @logger
+@browser_processes.launch()
 def Open_Electron_App(data_set):
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
 
@@ -578,6 +587,7 @@ def use_xvfb_or_headless(callback):
         return _ensure_display(callback)
 
 
+@browser_processes.launch()
 def _ensure_display(callback):
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
     if platform.system() == "Linux":
@@ -790,6 +800,8 @@ def _register_driver(driver_id, debug_port=None, *, driver=None, log_capabilitie
         root = browser_processes.track_driver(driver)
         with _session_lock:
             browser_processes.check_launch()
+            if driver_id in pending_quits(session):
+                raise RuntimeError(f"Retry teardown of driver '{driver_id}' before relaunch")
             previous = session.selenium_details.get(driver_id)
             detail = {
                 "driver": driver, "remote-debugging-port": debug_port, "process": root
@@ -816,11 +828,15 @@ def _register_driver(driver_id, debug_port=None, *, driver=None, log_capabilitie
 
 
 @logger
+@browser_processes.launch()
 def Open_Browser(browser, browser_options: BrowserOptions, driver_id="default", debug_port=None):
     """Launch browser from options and service object"""
     try:
         sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
         browser = browser.lower().strip()
+        if driver_id in pending_quits():
+            CommonUtil.ExecLog(sModuleInfo, f"Retry teardown of driver '{driver_id}' before relaunch", 3)
+            return "zeuz_failed"
         if browser == "ios":
             # Finds the appium binary and starts the server.
             appium_port = start_appium_server()
@@ -929,6 +945,7 @@ def Open_Browser(browser, browser_options: BrowserOptions, driver_id="default", 
 
 
 @logger
+@browser_processes.launch()
 def Go_To_Link_V2(step_data):
     selenium_details = _session().selenium_details
     from selenium.webdriver.chrome.options import Options
@@ -3557,10 +3574,16 @@ def _close_session(session, requested="", *, allow_retry=False):
 
     with _session_lock:
         details = session.selenium_details
-        if requested and requested not in details:
+        pending = pending_quits(session)
+        if requested and requested not in details and requested not in pending:
             CommonUtil.ExecLog(MODULE_NAME, f"Driver_id='{requested}' not found", 3)
             return "zeuz_failed"
-        closing = {key: details.pop(key) for key in ([requested] if requested else list(details))}
+        closing = {}
+        for key in [requested] if requested else [*details, *pending]:
+            closing[key] = (details if key in details else pending).pop(key)
+        if session.current_driver_id not in details:
+            session.current_driver_id = next(iter(details), None)
+            session.selenium_driver = details[session.current_driver_id]["driver"] if details else None
 
     success = True
     for driver_id, detail in closing.items():
@@ -3571,16 +3594,16 @@ def _close_session(session, requested="", *, allow_retry=False):
             success = False
             if allow_retry:
                 with _session_lock:
-                    details.setdefault(driver_id, detail)
+                    pending[driver_id] = detail
 
     with _session_lock:
         if session.current_driver_id not in details:
             session.current_driver_id = next(iter(details), None)
         session.selenium_driver = details[session.current_driver_id]["driver"] if details else None
-        if not details:
+        if not details and not pending:
             _parallel_sessions.pop(id(session), None)
 
-    if normal and not details and not _parallel_sessions:
+    if normal and not details and not pending and not _parallel_sessions:
         try:
             _stop_vdisplay()
         except Exception as error:

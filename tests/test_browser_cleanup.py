@@ -270,6 +270,27 @@ def test_login_survives_only_intermediate_delivery(deployment, mode):
     assert events.count("verified") == 1
 
 
+def test_disabled_console_logging_survives_multiple_cases_in_one_delivery(deployment, monkeypatch):
+    _, deliver = deployment
+    enabled = []
+    original = main.main
+
+    def multi(devices, payload):
+        info = payload[0]
+        info["run_time"]["zeuz_collect_browser_log"] = {"name": "logs", "value": "False"}
+        info["test_cases"].append(dict(info["test_cases"][0], testcase_no="TEST-2"))
+        return original(devices, payload)
+
+    def case(*args):
+        enabled.append(actions._console_enabled())
+        main.shared.Clean_Up_Shared_Variables("run")
+
+    monkeypatch.setattr(main, "main", multi)
+    monkeypatch.setattr(main, "run_test_case", case)
+    assert deliver("TEST-1", False) == "pass"
+    assert enabled == [False, False]
+
+
 def test_unverified_cleanup_blocks_report(deployment, monkeypatch):
     events, deliver = deployment
     monkeypatch.setattr(processes, "stop_remaining", lambda: False)
@@ -653,7 +674,11 @@ def test_real_parallel_browser_survives_failed_sibling(
             state["page"].evaluate("text => console.error(text)", title)
         actions.write_browser_logs()
         owned[index] = processes.track_driver(driver)
+        with main.shared.python_variables() as scope:
+            exec("def current_title(): return selenium_driver.title", scope)
         barrier.wait(timeout=15)
+        with main.shared.python_variables() as scope:
+            assert scope["current_title"]() == title
         assert (
             node.get_driver()
             is driver

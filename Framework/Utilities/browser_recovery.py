@@ -21,6 +21,8 @@ import psutil
 
 
 _LOG = logging.getLogger(__name__)
+_generation = uuid.uuid4().hex
+_TAG = "ZEUZ_BROWSER_OWNER"
 _guard = None
 _manifest = None
 _DUMPS = Path(__file__).resolve().parents[2] / "AutomationLog" / "watchdog"
@@ -36,6 +38,71 @@ def _directory():
         ]
     key = hashlib.sha256(repr(scope).encode()).hexdigest()[:24]
     return Path.home() / ".zeuz" / "browser-recovery" / key
+
+
+def enabled():
+    return _manifest is not None
+
+
+def browser_env(env=None):
+    """Tag only local launches. Never mutate the Node's environment or a CDP peer."""
+    source = os.environ if env is None else env
+    if not enabled():
+        return source
+    return {**source, _TAG: _generation}
+
+
+def _tagged_members(generation):
+    """Recover even a reparented Chromium child born between two snapshots.
+
+    Restrict inspection to same-user browser executables. A name alone never
+    proves ownership. A new interpreter (including execve) gets a fresh tag.
+    """
+    found = set()
+    if not generation or os.name != "posix":
+        return found
+    for proc in psutil.process_iter():
+        try:
+            if proc.pid <= 1 or not proc.name().lower().startswith(
+                (
+                    "chrome",
+                    "chromium",
+                    "google chrome",
+                    "headless_shell",
+                    "msedge",
+                    "microsoft edge",
+                    "firefox",
+                    "webkit",
+                )
+            ):
+                continue
+            if (
+                proc.uids().real == os.getuid()
+                and proc.environ().get(_TAG) == generation
+            ):
+                found.add(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            continue
+    return found
+
+
+def remaining_members():
+    """Run boundary only. Never sweep a generation on a journey/action timeout."""
+    if not enabled() or _guard is None:
+        return set()
+    members = _tagged_members(_generation)
+    try:
+        identities = json.loads(_manifest.with_suffix(".observed").read_text())
+    except FileNotFoundError:
+        return members
+    return members | _members({"members": identities})
+
+
+def _save_observed(path, members):
+    # Separate file so an observer cannot overwrite a concurrent registration.
+    tmp = path.with_suffix(".observing")
+    tmp.write_text(json.dumps([_identity(p) for p in members]))
+    tmp.replace(path.with_suffix(".observed"))
 
 
 def _identity(proc):
@@ -160,22 +227,39 @@ def _recover(path, last_sample=None):
     try:
         with path.open() as stream:
             record = json.load(stream)
-            if _resolve(record["owner"], owner=True) is not None:
+            owner = _resolve(record["owner"], owner=True)
+            generation = record.get("generation")
+            # execve retains PID and creation time. Only this PID itself can
+            # declare its prior interpreter superseded, never a sibling watcher.
+            replaced = (
+                owner is not None
+                and owner.pid == os.getpid()
+                and generation
+                and generation != _generation
+            )
+            if owner is not None and not replaced:
                 return True
             fcntl.flock(stream, fcntl.LOCK_EX)
             # A live owner can atomically replace the file between open and
             # the identity check. Never unlink or act on an older generation.
             if not os.path.samestat(os.fstat(stream.fileno()), path.stat()):
                 return _recover(path, last_sample)
-            members = _members(record)
+            observed = path.with_suffix(".observed")
+            if observed.exists():
+                record["members"].extend(json.loads(observed.read_text()))
+            members = _members(record) | _tagged_members(generation)
             report = dict(
                 owner=record["owner"],
                 last_sample=last_sample,
                 at_recovery=sample(members),
             )
-            report["survivors"] = sorted(p.pid for p in stop(members))
-            if not report["survivors"]:
+            survivors = stop(members)
+            report["survivors"] = sorted(p.pid for p in survivors)
+            if survivors:
+                _save_observed(path, survivors)
+            else:
                 path.unlink()
+                observed.unlink(missing_ok=True)
             try:
                 _DUMPS.mkdir(parents=True, exist_ok=True)
                 with tempfile.NamedTemporaryFile(
@@ -237,9 +321,12 @@ def _publish(processes):
         return
     if not processes:
         _manifest.unlink(missing_ok=True)
+        _manifest.with_suffix(".observed").unlink(missing_ok=True)
         return
     record = dict(
-        owner=_identity(psutil.Process()), members=[_identity(p) for p in processes]
+        owner=_identity(psutil.Process()),
+        generation=_generation,
+        members=[_identity(p) for p in processes],
     )
     tmp = _manifest.with_suffix(".tmp")
     tmp.write_text(json.dumps(record))
@@ -268,14 +355,23 @@ def _watch(path, parent_pid):
     # Only the Node holds the write end. The separate session survives a
     # terminal hangup, SIGKILL to the Node, or faulthandler's immediate exit.
     last_sample = None
+    observed = set()
     while True:
         try:
-            last_sample = sample(_members(json.loads(path.read_text()), expand=False))
-        except (OSError, ValueError, psutil.Error):
+            record = json.loads(path.read_text())
+            members = _members(record) | live(observed)
+            if members != observed:
+                _save_observed(path, members)
+                observed = members
+            last_sample = sample(members)
+        except FileNotFoundError:
+            observed.clear()
             last_sample = None
+        except (OSError, ValueError, psutil.Error):
+            pass
         # A forked worker may have inherited a copy of the pipe. Check the
         # parent as well, so that worker cannot keep a dead Node's watcher idle.
-        if os.getppid() != parent_pid or select.select([sys.stdin], [], [], 15)[0]:
+        if os.getppid() != parent_pid or select.select([sys.stdin], [], [], 2)[0]:
             break
     # The pipe can close slightly before the kernel marks the Node dead.
     try:

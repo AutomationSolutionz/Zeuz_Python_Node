@@ -477,3 +477,48 @@ def test_expired_action_cannot_drain_the_next_session(native):
         driver.emit("browser", "subsequent action")
         actions.write_browser_logs()
         assert driver.queues["browser"][0]["message"] == "subsequent action"
+
+
+def test_stalled_bridge_diagnostics_cannot_interrupt_native_action(native, monkeypatch):
+    node, driver, _ = native
+    started, release = threading.Event(), threading.Event()
+    interrupted = []
+    targets = []
+    worker = actions._ActionTimeoutWorker()
+    monkeypatch.setattr(actions, "_action_worker", worker)
+    monkeypatch.setattr(actions, "_get_action_timeout", lambda: 0.3)
+    monkeypatch.setattr(actions, "_force_kill_hung_browser_sessions", interrupted.append)
+    monkeypatch.setattr(actions, "load_testing", False)
+    node.selenium_details["first"]["process"] = "native"
+
+    class Slow(Driver):
+        def get_log(self, kind):
+            started.set()
+            release.wait(3)
+            return super().get_log(kind)
+
+    bridge_driver = Slow()
+    bridge_driver.emit("browser", "retained")
+    logs = driver_logs.DriverLogs(bridge_driver, {})
+
+    def run(_):
+        pw._browser_state.playwright_details["B"] = {
+            "process": "bridge", "bridge_logs": logs, "selenium_bridge": bridge_driver,
+        }
+        pw._browser_state.current_driver_id = "B"
+        node.browser_processes.using_browser("native")
+        pw.flush_bridge_logs(None)
+        targets.append(node.browser_processes._local.action.target)
+        return "passed"
+
+    try:
+        assert actions._run_action_with_timeout(run, []) == "passed"
+        assert started.is_set() and targets == ["bridge"] and not interrupted
+    finally:
+        release.set()
+        worker.retire()
+        worker.thread.join(4)
+        if logs._poll:
+            logs._poll.join(4)
+    assert bridge_driver.get_log("browser")[0]["message"] == "retained"
+    logs.close(bridge_driver)

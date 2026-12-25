@@ -26,6 +26,8 @@ def restore_active():
     sessions = _sessions(selenium, playwright)
     native, pages = sessions["selenium"], sessions["playwright"]
     owners = {key: backend for backend, entries in sessions.items() for key in entries}
+    if selenium:
+        owners.update(dict.fromkeys(selenium.pending_quits(), "selenium"))
     # A failed close is still addressable for retry, but its page may already be gone.
     pages = {key: state for key, state in pages.items() if not state.get("retry_close")}
     sr.Set_Shared_Variables("zeuz_browser_backends", owners)
@@ -71,6 +73,11 @@ def _dispatch(rows, switch):
     selenium, playwright = _backends()
     modules = {"selenium": selenium, "playwright": playwright}
     sessions = _sessions(selenium, playwright)
+    if not switch and selenium:
+        sessions["selenium"] = {**sessions["selenium"], **selenium.pending_quits()}
+    if switch:
+        sessions["playwright"] = {key: state for key, state in sessions["playwright"].items()
+                                  if not state.get("retry_close")}
     targets = [key for key in modules if not backend or key == backend]
     if driver_id:
         targets = [key for key in targets if driver_id in sessions[key]]

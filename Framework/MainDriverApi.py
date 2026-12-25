@@ -2138,6 +2138,7 @@ def main(device_dict, all_run_id_info):
                 shared.Set_Shared_Variables("zeuz_auto_teardown", "on")
             CommonUtil.global_var["zeuz_auto_teardown"] = run_id
             CommonUtil.global_var["zeuz_browser_memory"] = run_id
+            CommonUtil.global_var["zeuz_collect_browser_log"] = run_id
             if not _auto_teardown_after_test_case():
                 # Keep the backend selection and live handles together across
                 # Clean_Up_Shared_Variables, including cases in one delivery.

@@ -174,6 +174,8 @@ class _ActionTimeoutWorker:
         # cleanup have different waiting threads. Only wait() sets a deadline.
         result = concurrent.futures.Future()
         job = browser_processes.Action()
+        if timeout is not None:
+            job.deadline = time.monotonic() + timeout
         self._in_q.put((job, func, args, result))
         done, _ = concurrent.futures.wait([result], timeout=timeout)
         if not done:
@@ -218,8 +220,11 @@ def _close_journey():
         if pw is not None:
             success = pw._teardown() == "passed"
     finally:
-        if se is not None and se._session().selenium_details:
-            success = se._close_session(se._session()) == "passed" and success
+        try:
+            if se is not None and (se._session().selenium_details or se.pending_quits()):
+                success = se._close_session(se._session()) == "passed" and success
+        finally:
+            sr.clear_journey_variables()
     return success
 
 

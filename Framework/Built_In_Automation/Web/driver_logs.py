@@ -7,6 +7,8 @@ import threading
 import time
 from contextlib import contextmanager
 
+from Framework.Utilities import browser_processes
+
 
 def performance_enabled(capabilities):
     return any(
@@ -27,6 +29,7 @@ class DriverLogs:
         self._read = driver.get_log
         # A stalled WebDriver command must never block timeout cleanup.
         self._read_lock = threading.Lock()
+        self._poll = None
         self._lock = threading.Lock()
         self._closed = False
         self._files = {}
@@ -39,19 +42,43 @@ class DriverLogs:
         now = time.monotonic()
         if not force and now < self._next_read:
             return
+        if self._poll is not None and self._poll.is_alive():
+            return
+        budget = browser_processes.log_timeout()
+        if budget <= 0:
+            return
         self._next_read = now + 2
+        # Only WebDriver I/O runs off-thread. Keep report writes on the calling
+        # journey, and never schedule more reads behind a stalled one.
+        messages = []
+        errors = []
+        expired = threading.Event()
+        self._poll = threading.Thread(
+            target=self._collect, args=(messages, errors, expired),
+            name="zeuz_log_poll", daemon=True,
+        )
+        self._poll.start()
+        self._poll.join(budget)
+        if self._poll.is_alive():
+            expired.set()
+            warn("WebDriver log read exceeded its diagnostic timeout", 2)
+        for message in errors:
+            warn(message, 2)
+        if write_console is not None and messages:
+            write_console(messages[0])
+
+    def _collect(self, messages, errors, expired):
         for kind in ("browser", "performance"):
+            if expired.is_set():
+                return
             if kind == "performance" and not self.performance:
                 continue
             try:
                 rows = self.drain(kind)
-                if kind == "browser" and rows and write_console is not None:
-                    write_console(rows)
+                if kind == "browser" and rows:
+                    messages.append(rows)
             except Exception as error:
-                warn(
-                    f"Unable to collect WebDriver {kind} logs: {type(error).__name__}",
-                    2,
-                )
+                errors.append(f"Unable to collect WebDriver {kind} logs: {type(error).__name__}")
 
     def drain(self, kind):
         with self._read_lock:
