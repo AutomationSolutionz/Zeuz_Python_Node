@@ -813,6 +813,11 @@ class BrowserCleanupError(RuntimeError):
 _retained_run_id = None
 
 
+def _sample_browser_memory(phase):
+    if str(shared.shared_variables.get("zeuz_browser_memory", "")).strip().lower() in CommonUtil.affirmative_words:
+        browser_processes.log_memory(_retained_run_id, CommonUtil.current_tc_no, phase)
+
+
 def cleanup_driver_instances(*, include_appium=True):
     """Close both backends even after shared variables have been discarded."""
     failures = []
@@ -879,6 +884,7 @@ def finish_browser_run(*, changing_run=False):
         cleanup_driver_instances(include_appium=_auto_teardown_at_run_end())
         if node_health.stuck_threads():
             raise BrowserCleanupError("Timed-out workers still active. Withholding the completion report.")
+        _sample_browser_memory("run_end")
         _retained_run_id = None
 
 
@@ -1287,6 +1293,7 @@ def run_test_case(
         CommonUtil.CreateJsonReport(TCInfo=after_execution_dict)
         return "passed"
     finally:
+        _sample_browser_memory("test_end")
         # Capture lifetime is per test, even when the browser/login is retained.
         Playwright = sys.modules.get("Framework.Built_In_Automation.Web.Playwright.BuiltInFunctions")
         if not CommonUtil.debug_status and _auto_teardown_after_test_case():
@@ -2136,6 +2143,7 @@ def main(device_dict, all_run_id_info):
             if not shared.Test_Shared_Variables("zeuz_auto_teardown"):
                 shared.Set_Shared_Variables("zeuz_auto_teardown", "on")
             CommonUtil.global_var["zeuz_auto_teardown"] = run_id
+            CommonUtil.global_var["zeuz_browser_memory"] = run_id
             CommonUtil.global_var["zeuz_collect_browser_log"] = run_id
             if not _auto_teardown_after_test_case():
                 # Keep the backend selection and live handles together across

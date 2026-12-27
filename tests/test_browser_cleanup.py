@@ -348,6 +348,41 @@ sys.stdin.readline()
         assert not processes._live({child})
 
 
+def test_memory_sampling_is_opt_in(node, monkeypatch):
+    calls = []
+    monkeypatch.setattr(processes, "log_memory", lambda *args: calls.append(args))
+    monkeypatch.setattr(main, "_retained_run_id", "run")
+    monkeypatch.setattr(main.CommonUtil, "current_tc_no", "case")
+    main._sample_browser_memory("test_end")
+    main.shared.shared_variables["zeuz_browser_memory"] = "off"
+    main._sample_browser_memory("test_end")
+    assert not calls
+    main.shared.shared_variables["zeuz_browser_memory"] = "True"
+    main._sample_browser_memory("test_end")
+    assert calls == [("run", "case", "test_end")]
+
+
+def test_memory_samples_hide_process_arguments(node, monkeypatch):
+    import json
+
+    samples = []
+    monkeypatch.setattr(
+        main.CommonUtil, "ExecLog", lambda _, message, level: samples.append(message)
+    )
+    with subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)", "sensitive-arg"]
+    ) as child:
+        try:
+            processes.track(child)
+            processes.log_memory("run", "case", "test_end")
+            assert "sensitive-arg" not in samples[0]
+            rows = json.loads(samples[0].removeprefix("BROWSER_MEMORY "))["processes"]
+            assert {row["pid"] for row in rows} == {child.pid, processes.os.getpid()}
+            assert all("rss_mib" in row for row in rows)
+        finally:
+            child.kill()
+
+
 def test_replacement_driver_and_borrowed_context(node):
     calls = []
     node.selenium_driver = SimpleNamespace(quit=lambda: calls.append("old"))
