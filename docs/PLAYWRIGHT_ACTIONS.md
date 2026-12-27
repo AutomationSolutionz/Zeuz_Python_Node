@@ -208,22 +208,6 @@ WebDriver diagnostic reads wait at most two seconds per poll, with a shorter
 budget near an action deadline. A stalled poll emits a warning. Its late records
 remain available to the raw log reader while the session is open.
 
-### Run diagnostics
-
-To diagnose memory pressure, set `zeuz_browser_memory=true` for a diagnostic
-run. Look for `BROWSER_MEMORY` JSON records in the node log. Sampling is off
-by default. Each record includes the RunID, case, phase and one row per
-process, including the node's Python process.
-
-- `test_end` samples memory before automatic teardown. Check for steadily
-  growing renderer counts, repeated browser launches, or growth in one PID
-  across similar tests. Record the peak while runs overlap as well.
-- `run_end` samples after verified cleanup. Only the Python node should
-  remain in that sample. Compare it with the next run's baseline.
-- On Linux, sum `pss_mib` across distinct PIDs when available. Proportional
-  set size divides shared pages among processes. Summing `rss_mib` counts
-  shared pages repeatedly. A process viewer can also show the same process's
-  memory on multiple thread rows. Virtual address space does not measure RAM.
 
 For parallel deployments, increase concurrency gradually while monitoring
 host `MemAvailable` and checking kernel OOM logs. Closing completed sessions

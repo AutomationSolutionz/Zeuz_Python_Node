@@ -5,7 +5,6 @@ browser may outlive its parent, so collect descendants *before* closing a
 driver. Never search the host by executable name, display number or port.
 """
 
-import json
 import os
 import threading
 import time
@@ -235,43 +234,6 @@ def snapshot(journey=None):
             journey.update(children)
             return set(journey)
         return set(_owned)
-
-
-def log_memory(run_id, case, phase):
-    """Optional diagnostics. Never emit process arguments, URLs or credentials."""
-    from Framework.Utilities import CommonUtil
-
-    try:
-        rows = []
-        for proc in sorted(_live(snapshot()) | {psutil.Process()}, key=lambda p: p.pid):
-            try:
-                role = proc.name()
-                if "chrom" in role.lower():
-                    for arg in proc.cmdline():
-                        if arg in (
-                            "--type=renderer",
-                            "--type=gpu-process",
-                            "--type=utility",
-                            "--type=zygote",
-                        ):
-                            role = arg.split("=")[1]
-                            break
-                try:
-                    memory = proc.memory_full_info()
-                except psutil.AccessDenied:
-                    memory = proc.memory_info()
-                row = dict(
-                    pid=proc.pid, role=role, rss_mib=round(memory.rss / 2**20, 1)
-                )
-                if hasattr(memory, "pss"):
-                    row["pss_mib"] = round(memory.pss / 2**20, 1)
-                rows.append(row)
-            except psutil.NoSuchProcess:
-                continue
-        sample = dict(run_id=run_id, case=case, phase=phase, processes=rows)
-        CommonUtil.ExecLog("browser cleanup", "BROWSER_MEMORY " + json.dumps(sample), 1)
-    except Exception as error:
-        CommonUtil.ExecLog("browser cleanup", f"Memory sample unavailable: {error}", 2)
 
 
 def stop_remaining():

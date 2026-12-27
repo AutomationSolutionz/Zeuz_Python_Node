@@ -348,27 +348,6 @@ sys.stdin.readline()
         assert not processes._live({child})
 
 
-def test_memory_samples_hide_process_arguments(node, monkeypatch):
-    import json
-
-    samples = []
-    monkeypatch.setattr(
-        main.CommonUtil, "ExecLog", lambda _, message, level: samples.append(message)
-    )
-    with subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(30)", "sensitive-arg"]
-    ) as child:
-        try:
-            processes.track(child)
-            processes.log_memory("run", "case", "test_end")
-            assert "sensitive-arg" not in samples[0]
-            rows = json.loads(samples[0].removeprefix("BROWSER_MEMORY "))["processes"]
-            assert {row["pid"] for row in rows} == {child.pid, processes.os.getpid()}
-            assert all("rss_mib" in row for row in rows)
-        finally:
-            child.kill()
-
-
 def test_replacement_driver_and_borrowed_context(node):
     calls = []
     node.selenium_driver = SimpleNamespace(quit=lambda: calls.append("old"))
