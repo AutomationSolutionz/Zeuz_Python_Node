@@ -148,7 +148,8 @@ def test_retirement_waits_for_verified_empty_ownership(monkeypatch):
     assert retired == [1]
 
 
-def test_concurrent_launch_waits_for_idle_retirement(monkeypatch):
+@pytest.mark.parametrize("stage", ["early_scan", "retirement"])
+def test_concurrent_launch_waits_for_idle_retirement(monkeypatch, stage):
     monkeypatch.setattr(processes, "_owned", set())
     monkeypatch.setattr(processes, "_roots", set())
     monkeypatch.setattr(recovery, "_manifest", None)
@@ -167,7 +168,14 @@ def test_concurrent_launch_waits_for_idle_retirement(monkeypatch):
         with processes.launch():
             launched.set()
 
-    monkeypatch.setattr(recovery, "retire_idle_guard", retire)
+    if stage == "early_scan":
+        def scan():
+            assert retire()
+            return set()
+
+        monkeypatch.setattr(recovery, "remaining_members", scan)
+    else:
+        monkeypatch.setattr(recovery, "retire_idle_guard", retire)
     cleanup = threading.Thread(
         target=lambda: verified.append(processes.stop_remaining())
     )
@@ -538,7 +546,8 @@ print(os.getpid(), flush=True)
         proc.wait()
 
 
-def test_watcher_remembers_detached_child_of_exited_service(registry, monkeypatch):
+@pytest.mark.parametrize("replace_guard", [False, True])
+def test_watcher_remembers_detached_child_of_exited_service(registry, monkeypatch, replace_guard):
     monkeypatch.setattr(recovery, "_guard", None)
     service = subprocess.Popen(
         [
@@ -556,7 +565,7 @@ time.sleep(25)
         stdout=subprocess.PIPE,
         text=True,
     )
-    child = None
+    child = replacement = None
     try:
         monkeypatch.setattr(processes, "_roots", set())
         monkeypatch.setattr(processes, "_owned", set())
@@ -576,6 +585,13 @@ time.sleep(25)
         # Run cleanup takes this snapshot before calling stop_remaining.
         assert not processes.snapshot()
         assert child in recovery.remaining_members()
+        if replace_guard:
+            recovery._guard.kill()
+            recovery._guard.wait(timeout=3)
+            replacement = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(25)"])
+            new_root = processes.track(replacement)
+            wait_for(lambda: recovery._identity(new_root) in json.loads(observed.read_text()))
+            assert child in recovery.remaining_members()
         processes._restarting.set()  # No framework logging during recovery.
         assert processes.stop_remaining()
         assert not recovery.live({child}) and recovery.guard_pid() is None
@@ -583,6 +599,9 @@ time.sleep(25)
     finally:
         service.kill()
         service.wait()
+        if replacement:
+            replacement.kill()
+            replacement.wait()
         if child:
             recovery.stop({child})
         recovery.publish(set())
@@ -622,3 +641,68 @@ def test_late_tagged_child_and_retry_without_watcher(registry, monkeypatch):
         for proc in (root, child):
             proc.kill()
             proc.wait(timeout=3)
+
+
+def test_restart_deadline_includes_launch_lock(monkeypatch):
+    monkeypatch.setattr(processes, "_restarting", threading.Event())
+    monkeypatch.setattr(processes, "stop_remaining", lambda: pytest.fail("expired sweep"))
+    results = []
+    with processes._launches:
+        thread = threading.Thread(target=lambda: results.append(processes.prepare_restart(0.1)))
+        thread.start()
+        thread.join(1)
+        assert results == [False]
+    thread.join(2)
+
+
+@pytest.mark.skipif(not shutil.which("chromedriver"), reason="requires ChromeDriver")
+@pytest.mark.parametrize("registered", [True, False])
+def test_first_service_crash_before_readiness(registry, registered):
+    """The tag is recoverable even before Popen returns to Selenium."""
+    script = """
+import sys, time, json
+from pathlib import Path
+from Framework.Utilities import browser_recovery as rec, browser_processes as bp
+
+rec.start(Path(sys.argv[1]))
+if sys.argv[3] == 'before':
+    def pause(process):
+        print(json.dumps([process.pid, rec.guard_pid() is not None, []]), flush=True)
+        time.sleep(30)
+    bp.track = pause
+
+class SlowService(bp.ChromeService):
+    def _start_process(self, path):
+        self.armed = rec._manifest.exists() and rec.guard_pid() is not None
+        super()._start_process(path)
+
+    def is_connectable(self):
+        identities = json.loads(rec._manifest.read_text())['members'] if rec._manifest.exists() else []
+        print(json.dumps([self.process.pid, self.armed, identities]), flush=True)
+        time.sleep(30)
+        return True
+
+SlowService(executable_path=sys.argv[2]).start()
+"""
+    parent = subprocess.Popen(
+        [sys.executable, "-c", script, str(registry), shutil.which("chromedriver"),
+         "after" if registered else "before"],
+        stdout=subprocess.PIPE, text=True,
+    )
+    driver = None
+    try:
+        import select
+
+        assert select.select([parent.stdout], [], [], 10)[0]
+        pid, armed, members = json.loads(parent.stdout.readline())
+        driver = psutil.Process(pid)
+        assert armed
+        assert (recovery._identity(driver) in members) == registered
+        parent.kill()
+        parent.wait(timeout=3)
+        wait_for(lambda: not recovery.live({driver}) and not list(registry.glob("owner-*.json")))
+    finally:
+        parent.kill()
+        parent.wait()
+        if driver:
+            recovery.stop({driver})

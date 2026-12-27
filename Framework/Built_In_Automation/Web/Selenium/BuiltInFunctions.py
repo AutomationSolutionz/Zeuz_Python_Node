@@ -815,8 +815,6 @@ def flush_driver_logs(driver, write_console, *, force):
         if browser_processes.action_cancelled():
             return True
         if force or detail["driver"] is session.selenium_driver:
-            # A blocked log command at step end belongs to this driver only.
-            browser_processes.using_browser(detail.get("process"))
             logs.flush(write_console, _warn_log, force=force)
     return managed
 

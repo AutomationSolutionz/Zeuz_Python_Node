@@ -11,6 +11,17 @@ from contextlib import contextmanager
 from Framework.Utilities import browser_processes
 
 
+# One deployment per interpreter. A repeated case ID can still have a new
+# report directory, so use an identity for each invocation.
+_report = object()
+
+
+def begin_case():
+    """Detach outstanding diagnostics from the previous case's report."""
+    global _report
+    _report = object()
+
+
 def performance_enabled(capabilities):
     return any(
         capabilities.get(key, {}).get("performance", "OFF") != "OFF"
@@ -43,9 +54,11 @@ class DriverLogs:
         driver.get_log = self.get_log
 
     def flush(self, write_console, warn, *, force):
+        browser_processes.using_browser(None)
         if self._poll is not None and self._poll.is_alive():
             return
-        self._report_console(write_console)
+        origin = _report
+        self._report_console()
         now = time.monotonic()
         if not force and now < self._next_read:
             return
@@ -58,7 +71,7 @@ class DriverLogs:
         errors = []
         expired = threading.Event()
         self._poll = threading.Thread(
-            target=self._collect, args=(write_console is not None, errors, expired),
+            target=self._collect, args=(origin, write_console, errors, expired),
             name="zeuz_log_poll", daemon=True,
         )
         self._poll.start()
@@ -68,18 +81,20 @@ class DriverLogs:
             warn("WebDriver log read exceeded its diagnostic timeout", 2)
         for message in errors:
             warn(message, 2)
-        self._report_console(write_console)
+        self._report_console()
 
-    def _report_console(self, write_console):
+    def _report_console(self):
         while self._console:
             try:
-                batch = self._console.popleft()
+                origin, writer, batch = self._console.popleft()
             except IndexError:  # Concurrent close.
                 return
-            if write_console is not None:
-                write_console(batch)
+            # Never write into another case's report. The independent raw
+            # archive still contains every row, even after the report closes.
+            if origin is _report:
+                writer(batch)
 
-    def _collect(self, report, errors, expired):
+    def _collect(self, origin, writer, errors, expired):
         for kind in ("browser", "performance"):
             if expired.is_set():
                 return
@@ -87,10 +102,10 @@ class DriverLogs:
                 continue
             try:
                 rows = self.drain(kind)
-                if report and kind == "browser" and rows:
+                if writer is not None and kind == "browser" and rows:
                     with self._lock:
-                        if not self._closed:
-                            self._console.append(rows)
+                        if not self._closed and origin is _report:
+                            self._console.append((origin, writer, rows))
             except Exception as error:
                 errors.append(f"Unable to collect WebDriver {kind} logs: {type(error).__name__}")
 

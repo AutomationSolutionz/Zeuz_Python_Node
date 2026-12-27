@@ -96,29 +96,36 @@ def playwright_transport(playwright):
 
 def prepare_restart(timeout=15, *, stop_children=None):
     """A frozen worker must not block watchdog recovery or allow another launch."""
-    with _launches:
-        _restarting.set()
+    # Retirement can hold _launches while waiting on I/O. Even acquiring
+    # that lock must be covered by the watchdog's deadline.
+    deadline = time.monotonic() + timeout
+    _restarting.set()
     verified = threading.Event()
 
     def cleanup():
         try:
             with _launches:
-                if not _launches.wait_for(lambda: _in_flight == 0, timeout):
+                if not _launches.wait_for(
+                    lambda: _in_flight == 0, max(0, deadline - time.monotonic())
+                ) or time.monotonic() >= deadline:
                     return
             if not stop_remaining():
+                return
+            if time.monotonic() >= deadline:
                 return
             if stop_children is not None:
                 stop_children()
                 # A driver launch already in flight may have registered late.
                 if not stop_remaining():
                     return
-            verified.set()
+            if time.monotonic() < deadline:
+                verified.set()
         except Exception as error:
             print(f"[watchdog] Browser verification failed: {error}", flush=True)
 
     worker = threading.Thread(target=cleanup, name="zeuz_verify_browsers", daemon=True)
     worker.start()
-    worker.join(timeout)
+    worker.join(max(0, deadline - time.monotonic()))
     return verified.is_set()
 
 
@@ -190,10 +197,16 @@ class ChromeService(Service):
     @launch()
     def start(self):
         self.env = browser_recovery.browser_env(self.env)
-        try:
-            super().start()
-        finally:
-            track(getattr(self, "process", None))
+        # A crash between spawn and registration must leave a recoverable
+        # generation, even on the first launch after idle retirement.
+        with _lock:
+            browser_recovery.arm(_owned)
+        super().start()
+
+    def _start_process(self, path):
+        super()._start_process(path)
+        # Selenium's readiness loop can block for seconds after Popen.
+        track(self.process)
 
 
 def track_driver(driver):
@@ -263,20 +276,21 @@ def log_memory(run_id, case, phase):
 
 def stop_remaining():
     """Run boundary only. Individual action timeouts must never sweep the node."""
-    observed = browser_recovery.remaining_members()
-    members = snapshot() | observed
-    _stop(members, scan=False)
-    # Re-scan after termination, including children created by exiting services.
-    if members:
-        late = browser_recovery.remaining_members() - members
-        if late:
-            _stop(late)
-    # A new launch can start during teardown. Serialize the final empty check
-    # and retirement with launch reservations and late process registration.
-    with _launches, _lock:
-        if _in_flight or _owned:
+    # Refuse to sweep a launch still registering. Once idle, keep new
+    # reservations out until both scans and watcher retirement are finished.
+    with _launches:
+        if _in_flight:
             return False
-        return browser_recovery.retire_idle_guard()
+        members = browser_recovery.remaining_members() | snapshot()
+        _stop(members, scan=False)
+        if members:
+            late = browser_recovery.remaining_members() - members
+            if late:
+                _stop(late)
+        with _lock:
+            if _owned:
+                return False
+            return browser_recovery.retire_idle_guard()
 
 
 def stop_journey(journey):

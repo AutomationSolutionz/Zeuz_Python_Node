@@ -360,20 +360,26 @@ def start(directory=None):
     _manifest = directory / f"owner-{os.getpid()}-{uuid.uuid4().hex}.json"
 
 
-def publish(processes):
+def arm(processes):
+    """Persist the generation before spawn. Called under the ownership lock."""
+    if enabled() and (guard_pid() is None or _guard.stdin.closed or not _manifest.exists()):
+        publish(processes, arming=True)
+
+
+def publish(processes, *, arming=False):
     # Storage failures must not prevent the in-process cleanup from running.
     try:
-        _publish(processes)
+        _publish(processes, arming=arming)
     except (OSError, psutil.Error):
         _LOG.exception("Could not update the browser crash watcher")
 
 
-def _publish(processes):
+def _publish(processes, *, arming=False):
     """Called under browser_processes._lock after changing the ownership set."""
     global _guard
     if _manifest is None:
         return
-    if not processes:
+    if not processes and not arming:
         # An empty local snapshot cannot disprove ownership of a reparented
         # descendant. Only verified run cleanup may remove the recovery data.
         return
@@ -453,10 +459,18 @@ def _watch(path, parent_pid):
     # Only the Node holds the write end. The separate session survives a
     # terminal hangup, SIGKILL to the Node, or faulthandler's immediate exit.
     last_sample = None
-    observed = set()
+    observed = None
     while True:
         try:
             record = json.loads(path.read_text())
+            if observed is None:
+                # A previous watcher may be the only witness to a detached
+                # child. Validate saved PID, start time and UID before merging.
+                try:
+                    saved = json.loads(path.with_suffix(".observed").read_text())
+                except FileNotFoundError:
+                    saved = []
+                observed = _members({"members": saved}, expand=False)
             members = _members(record, observer_parent=parent_pid)
             members.update(live(observed - members))
             if members != observed:
@@ -464,7 +478,7 @@ def _watch(path, parent_pid):
                 observed = members
             last_sample = sample(members)
         except FileNotFoundError:
-            observed.clear()
+            observed = None
             last_sample = None
         except (OSError, ValueError, psutil.Error):
             pass

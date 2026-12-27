@@ -202,10 +202,11 @@ def _element(data_set, all_elements=False, root=None):
 
 
 def _set_active(driver_id):
-    _browser_state.current_driver_id = driver_id
     state = _browser_state.playwright_details[driver_id]
     browser_processes.using_browser(state.get("process"))
     bridge = state.get("selenium_bridge")
+    if state.get("retry_close"):
+        raise RuntimeError("Playwright session is pending teardown")
     if bridge is not None:
         session = state["context"].new_cdp_session(state["page"])
         try:
@@ -213,6 +214,11 @@ def _set_active(driver_id):
         finally:
             session.detach()
         bridge.switch_to.window(target_id)
+    elif driver_id != _browser_state.current_driver_id:
+        # Process pending disconnect events before committing a switch even
+        # for browsers without a Selenium bridge.
+        state["page"].title()
+    _browser_state.current_driver_id = driver_id
     _browser_state.playwright_page = state["page"]
     sr.Set_Shared_Variables("playwright_page", _browser_state.playwright_page)
     sr.Set_Shared_Variables("common_driver", state.get("frame") or _browser_state.playwright_page)
@@ -335,7 +341,6 @@ def flush_bridge_logs(write_console, *, force=False):
         if logs is not None and (force or driver_id == _browser_state.current_driver_id):
             if browser_processes.action_cancelled():
                 return
-            browser_processes.using_browser(state.get("process"))
             logs.flush(write_console, _log, force=force)
 
 

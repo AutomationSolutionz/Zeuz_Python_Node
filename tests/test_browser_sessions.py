@@ -224,3 +224,50 @@ def test_parallel_saved_functions_stay_with_their_browser(browsers):
 
     with ThreadPoolExecutor(2) as pool:
         list(pool.map(journey, range(2)))
+
+
+@pytest.mark.parametrize("bridge", [True, False])
+def test_failed_switch_preserves_active_playwright_session(browsers, monkeypatch, bridge):
+    _, values = browsers
+    good, bad = page(), page()
+    pw._browser_state.playwright_details.update(good=good, bad=bad)
+    assert sessions.switch_browser(target("good")) == "passed"
+    if bridge:
+        bad["selenium_bridge"] = Mock()
+        bad["selenium_bridge"].switch_to.window.side_effect = RuntimeError("lost target")
+    else:
+        bad["page"].title.side_effect = RuntimeError("page closed")
+    monkeypatch.setattr(sa.CommonUtil, "Exception_Handler", lambda *_: "zeuz_failed")
+    assert sessions.switch_browser(target("bad")) == "zeuz_failed"
+    assert pw._browser_state.current_driver_id == "good"
+    assert pw.get_page() is values["playwright_page"] is values["common_driver"] is good["page"]
+
+
+def test_in_place_python_aliases_cannot_escape_a_journey(browsers):
+    from concurrent.futures import ThreadPoolExecutor
+    from Framework.Utilities import browser_processes as bp
+
+    _, shared = browsers
+    shared.update(bucket={"nested": ([],)}, plain=[])
+    barrier = threading.Barrier(2)
+
+    def journey(i):
+        with bp.action_scope(bp.Action(), set()):
+            driver = object()
+            sa.sr.Set_Shared_Variables("selenium_driver", driver)
+            try:
+                with sa.sr.python_variables() as scope:
+                    if not i:
+                        exec("bucket['nested'][0].append(selenium_driver)\nplain.append(1)", scope)
+                    barrier.wait(timeout=5)
+                    assert not shared["bucket"]["nested"][0]
+                barrier.wait(timeout=5)
+                with sa.sr.python_variables() as scope:
+                    assert scope["bucket"]["nested"][0] == ([] if i else [driver])
+                    assert scope["plain"] == [1]
+            finally:
+                sa.sr.clear_journey_variables()
+
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(journey, range(2)))
+    assert shared["bucket"] == {"nested": ([],)}

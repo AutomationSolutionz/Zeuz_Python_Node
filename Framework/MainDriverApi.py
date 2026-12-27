@@ -1091,6 +1091,8 @@ def run_test_case(
     try:
         TestCaseStartTime = time.time()
         test_case = str(TestCaseID).replace("#", "no")
+        from Framework.Built_In_Automation.Web import driver_logs
+        driver_logs.begin_case()
         CommonUtil.current_tc_no = test_case
         CommonUtil.current_tc_name = testcase_info['title']
         # If the node stops during this test case, this is the one to report.

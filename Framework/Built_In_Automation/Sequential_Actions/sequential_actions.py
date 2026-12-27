@@ -489,6 +489,8 @@ def _console_enabled():
 
 def _write_console(rows):
     for row in rows:
+        if browser_processes.action_cancelled():
+            break
         CommonUtil.ExecLog(
             "write_browser_logs : " + MODULE_NAME, row["message"], 6,
             print_Execlog=CommonUtil.show_browser_log,
@@ -497,6 +499,9 @@ def _write_console(rows):
 
 @vtimed_func("SA.write_browser_logs")
 def write_browser_logs(_data_set=(), *, step_end=True):
+    # The browser action has returned. A diagnostic timeout must never
+    # interrupt its browser or another retained session.
+    browser_processes.using_browser(None)
     if browser_processes.action_cancelled():
         return
     try:

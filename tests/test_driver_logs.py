@@ -471,8 +471,9 @@ def test_expired_action_cannot_drain_the_next_session(native):
     root = object()
     node.selenium_details["first"]["process"] = root
     with processes.action_scope(action, None):
+        processes.using_browser(root)
         actions.write_browser_logs()
-        assert action.target is root
+        assert action.target is None
         action.cancelled.set()
         driver.emit("browser", "subsequent action")
         actions.write_browser_logs()
@@ -513,7 +514,7 @@ def test_stalled_bridge_diagnostics_cannot_interrupt_native_action(native, monke
 
     try:
         assert actions._run_action_with_timeout(run, []) == "passed"
-        assert started.is_set() and targets == ["bridge"] and not interrupted
+        assert started.is_set() and targets == [None] and not interrupted
     finally:
         release.set()
         worker.retire()
@@ -550,6 +551,79 @@ def test_late_console_batch_is_reported_once_and_preserves_raw_read(monkeypatch,
         assert [r["message"] for r in reports] == expected
         assert [r["message"] for r in driver.get_log("browser")] == ["late", "next"]
         assert driver.get_log("browser") == []
+    finally:
+        release.set()
+        logs.close(driver)
+
+
+@pytest.mark.parametrize("backend", ["selenium", "playwright"])
+def test_slow_console_reporting_never_interrupts_retained_sessions(native, monkeypatch, backend):
+    node, driver, _ = native
+    worker = actions._ActionTimeoutWorker()
+    started, release = threading.Event(), threading.Event()
+    interrupted = []
+    monkeypatch.setattr(actions, "_action_worker", worker)
+    monkeypatch.setattr(actions, "_get_action_timeout", lambda: 0.3)
+    monkeypatch.setattr(actions, "_force_kill_hung_browser_sessions", interrupted.append)
+    monkeypatch.setattr(actions, "load_testing", False)
+    monkeypatch.setattr(actions.node_health, "_workers", [])
+    node.selenium_details["first"]["process"] = "native"
+    state = bridge()
+    state["process"] = "retained"
+
+    def slow_report(rows):
+        started.set()
+        release.wait(3)
+
+    def run(_):
+        pw._browser_state.playwright_details["B"] = state
+        pw._browser_state.current_driver_id = "B"
+        node.browser_processes.using_browser("native")
+        actions.write_browser_logs()
+
+    run._zeuz_thread_affine = True
+    monkeypatch.setattr(actions, "_write_console", slow_report)
+    emitter = driver if backend == "selenium" else state["selenium_bridge"]
+    emitter.emit("browser", "test")
+    try:
+        assert actions._run_action_with_timeout(run, []) == "zeuz_failed"
+        assert started.is_set() and not interrupted
+        release.set()
+        assert emitter.get_log("browser")[0]["message"] == "test"
+    finally:
+        release.set()
+        worker.retire()
+        worker.thread.join(4)
+        pw._close_selenium_bridge(state)
+
+
+@pytest.mark.parametrize("finish_before_boundary", [True, False])
+def test_late_console_batch_does_not_cross_report_boundary(monkeypatch, finish_before_boundary):
+    release = threading.Event()
+
+    class Slow(Driver):
+        def get_log(self, kind):
+            assert release.wait(3)
+            return super().get_log(kind)
+
+    driver = Slow()
+    logs = driver_logs.DriverLogs(driver, {})
+    monkeypatch.setattr(driver_logs.browser_processes, "log_timeout", lambda: 0.05)
+    output = []
+    try:
+        driver.emit("browser", "first")
+        logs.flush(output.extend, lambda *_: None, force=True)
+        assert not output
+        if not finish_before_boundary:
+            driver_logs.begin_case()
+        release.set()
+        logs._poll.join(3)
+        if finish_before_boundary:
+            driver_logs.begin_case()
+        driver.emit("browser", "second")
+        logs.flush(output.extend, pytest.fail, force=True)
+        assert [r["message"] for r in output] == ["second"]
+        assert [r["message"] for r in driver.get_log("browser")] == ["first", "second"]
     finally:
         release.set()
         logs.close(driver)

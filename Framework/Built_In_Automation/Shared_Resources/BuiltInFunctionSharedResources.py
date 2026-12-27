@@ -1513,6 +1513,24 @@ def clear_journey_variables():
     _browser_local.__dict__.clear()
 
 
+def _pin_python_objects(value, memo, seen):
+    """Copy container structure without cloning live clients, modules or functions."""
+    if type(value) in (str, bytes, int, float, bool, type(None)):
+        return
+    if type(value) not in (dict, list, tuple, set, frozenset):
+        memo[id(value)] = value
+        return
+    if id(value) in seen:
+        return
+    seen.add(id(value))
+    if type(value) is dict:
+        for key in value:
+            _pin_python_objects(key, memo, seen)
+        value = value.values()
+    for item in value:
+        _pin_python_objects(item, memo, seen)
+
+
 @contextmanager
 def python_variables():
     """Functions retain their globals dict. Refresh that same dict on each action."""
@@ -1524,7 +1542,21 @@ def python_variables():
     private = _browser_local.__dict__.setdefault("private", {})
     values.clear()
     values.update(Shared_Variable_Export())
-    before = values.copy()
+    # An in-place mutation must never become visible to another journey
+    # before we validate the result. Preserve aliases within this namespace.
+    before = {}
+    memo, seen = {}, set()
+    for key, value in list(values.items()):
+        if key in private or key in _BROWSER_KEYS:
+            before[key] = value
+            continue
+        if _contains_browser_handle(value):
+            values.pop(key)
+            continue
+        before[key] = value
+        if type(value) in (list, dict, tuple, set, frozenset):
+            _pin_python_objects(value, memo, seen)
+            values[key] = copy.deepcopy(value, memo)
     try:
         yield values
     finally:
@@ -1535,14 +1567,24 @@ def python_variables():
             target = _variables_for(key)
             if target.get(key) is before[key]:
                 target.pop(key, None)
+        published = {}
         for key, value in values.items():
             if key in before and value is before[key]:
                 continue
-            if key not in _BROWSER_KEYS and not _plain_data(value):
-                private[key] = value
-            else:
-                private.pop(key, None)
-                _variables_for(key)[key] = value
+            if key not in _BROWSER_KEYS:
+                if not _plain_data(value):
+                    private[key] = value
+                    continue
+                if key in before and memo.get(id(before[key])) is value:
+                    try:
+                        if value == before[key]:
+                            continue
+                    except RecursionError:
+                        pass  # Self-referential containers cannot compare by value.
+                # A function may retain the original list after this action.
+                value = copy.deepcopy(value, published)
+            private.pop(key, None)
+            _variables_for(key)[key] = value
 
 
 def Shared_Variable_Export():
