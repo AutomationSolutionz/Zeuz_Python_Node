@@ -264,7 +264,13 @@ def log_memory(run_id, case, phase):
 def stop_remaining():
     """Run boundary only. Individual action timeouts must never sweep the node."""
     observed = browser_recovery.remaining_members()
-    _stop(snapshot() | observed, scan=False)
+    members = snapshot() | observed
+    _stop(members, scan=False)
+    # Re-scan after termination, including children created by exiting services.
+    if members:
+        late = browser_recovery.remaining_members() - members
+        if late:
+            _stop(late)
     # A new launch can start during teardown. Serialize the final empty check
     # and retirement with launch reservations and late process registration.
     with _launches, _lock:
@@ -284,7 +290,7 @@ def interrupt_browser(root):
     with _lock:
         if root not in _owned:
             return
-    _stop({root})
+    return _stop({root})
 
 
 def _stop(processes, *, scan=True):

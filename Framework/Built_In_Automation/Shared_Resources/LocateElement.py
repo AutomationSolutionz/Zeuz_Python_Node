@@ -8,6 +8,7 @@ import sys, time, re
 import inspect
 import traceback
 from typing import Literal
+from contextvars import ContextVar
 from pathlib import Path
 from Framework.Utilities import CommonUtil
 from Framework.Utilities.CommonUtil import passed_tag_list, failed_tag_list
@@ -23,13 +24,22 @@ import selenium
 from xml.etree.ElementTree import tostring, fromstring
 global WebDriver_Wait
 WebDriver_Wait = 2
-global generic_driver
+# Legacy defaults for callers invoking low-level helpers directly. A lookup
+# overrides them only in its own context, including during nested searches.
 generic_driver = None
-# driver type will be set globally so we can use it anytime
-global driver_type
 driver_type = None
+_lookup_driver = ContextVar("lookup_driver")
+_lookup_type = ContextVar("lookup_type")
 
 MODULE_NAME = inspect.getmodulename(__file__)
+
+def _current_driver():
+    return _lookup_driver.get(generic_driver)
+
+
+def _current_type():
+    return _lookup_type.get(driver_type)
+
 
 def build_css_selector_query(dataset:list[list[str]]) -> str:
     """ Builds css selector query from dataset """
@@ -106,6 +116,7 @@ get_element_return_type = list[selenium.webdriver.remote.webelement.WebElement] 
 def shadow_root_elements(shadow_root_ds: list[list[str]], element_ds: list[list[str]], Filter: str, element_wait: float, return_all_elements: bool) -> get_element_return_type:
     """Traverses nested shadow roots and returns the target element"""
 
+    generic_driver = _current_driver()
     try:
         sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
         current_root = generic_driver  # Start with main document
@@ -223,17 +234,26 @@ def Get_Element(step_data_set, driver, query_debug=False, return_all_elements=Fa
     if you are trying to produce a query from a step dataset, make sure you provide query_debug =True.  This is
     good when you are just trying to see how your step data would be converted to a query for testing local runs
     """
-    if _is_playwright_object(driver):
-        return _playwright_get_element(
-            step_data_set, driver, return_all_elements=return_all_elements, element_wait=element_wait
-        )
+    token = _lookup_driver.set(driver)
+    try:
+        if _is_playwright_object(driver):
+            return _playwright_get_element(
+                step_data_set, driver, return_all_elements=return_all_elements, element_wait=element_wait
+            )
+        kind = _lookup_type.set(_driver_type(query_debug))
+        try:
+            return _find_element(step_data_set, driver, query_debug, return_all_elements, element_wait, single_attempt)
+        finally:
+            _lookup_type.reset(kind)
+    finally:
+        _lookup_driver.reset(token)
+
+
+def _find_element(step_data_set, driver, query_debug, return_all_elements, element_wait, single_attempt):
+    generic_driver = driver
+    driver_type = _lookup_type.get()
     try:
         sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
-        global generic_driver
-        generic_driver = driver
-        # Check the driver that is given and set the driver type
-        global driver_type
-        driver_type = _driver_type(query_debug)
 
         # Checking whether the given element is web element or web driver
         if isinstance(driver, selenium.webdriver.remote.webelement.WebElement):
@@ -533,6 +553,7 @@ def _construct_query(step_data_set, web_element_object=False):
     If web_element_object = True then it will generate a xpath so that find_elements can find only the child elements
     inside the given parent element
     """
+    driver_type = _current_type()
     try:
         sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
         collect_all_attribute = [x[0].strip().lower() for x in step_data_set]
@@ -705,6 +726,7 @@ def _driver_type(query_debug):
     """
     This function will find out what type of driver it is.  Query changes slightly for certain cases based on appium, selenium and xml.
     """
+    generic_driver = _current_driver()
     driver_type = None
     # check if its Appium, selenium or XML
     try:
@@ -731,6 +753,8 @@ def _construct_xpath_list(parameter_list, add_dot=False):
     """
     This function constructs the raw data from step data into a xpath friendly format but in a list
     """
+    driver_type = _current_type()
+    generic_driver = _current_driver()
     try:
         # Setting the list empty
         element_main_body_list = []
@@ -827,6 +851,7 @@ def _construct_xpath_string_from_list(xpath_list):
 @vtimed_func("LocateElement._switch", min_seconds=0.05)
 def _switch(step_data_set):
     "here we switch the global driver to any of the switch call"
+    generic_driver = _current_driver()
     try:
         sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
         # find if frame switch is there.  If user enters more than one frame, it will ignore
@@ -1021,7 +1046,7 @@ def auto_scroll_appium(data_set, element_query):
     Cross-platform auto scroll to a scrollable element to find a matching element.
     Supports Android, iOS, and macOS.
     """
-    global generic_driver
+    generic_driver = _current_driver()
     all_matching_elements_visible_invisible = []
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
 
@@ -1162,7 +1187,8 @@ def _get_xpath_or_css_element(element_query, css_xpath,data_set, index_number=No
     We also consider if user sent index. If they did, we send them the index they provided
     If return_all_elements = True then we return all elements.
     """
-    global generic_driver
+    driver_type = _current_type()
+    generic_driver = _current_driver()
     try:
         all_matching_elements_visible_invisible = False
         sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
@@ -1537,7 +1563,7 @@ def _playwright_get_element(step_data_set, root, return_all_elements=False, elem
                 normal_rows.append((left, middle, right))
 
         if get_parameter:
-            result = sr.parse_variable(get_parameter)
+            result = CommonUtil.ZeuZ_map_code_decoder(sr.parse_variable(get_parameter))
             return result if result not in failed_tag_list else "zeuz_failed"
 
         for level in sorted(shadow_rows):
@@ -1548,9 +1574,7 @@ def _playwright_get_element(step_data_set, root, return_all_elements=False, elem
         raw_css = next((right for left, _middle, right in normal_rows if left.strip().lower() in ("css", "css selector", "css_selector")), None)
         raw_xpath = next((right for left, _middle, right in normal_rows if left.strip().lower() == "xpath"), None)
 
-        global driver_type
-        previous_type = driver_type
-        driver_type = "selenium"  # query construction is browser-neutral XPath
+        token = _lookup_type.set("selenium")  # browser-neutral XPath
         try:
             if raw_css is not None:
                 query, query_type = raw_css, "css"
@@ -1559,7 +1583,7 @@ def _playwright_get_element(step_data_set, root, return_all_elements=False, elem
             else:
                 query, query_type = _construct_query(normal_rows, _is_playwright_locator(root))
         finally:
-            driver_type = previous_type
+            _lookup_type.reset(token)
 
         if shadow_rows and raw_css is None and raw_xpath is None:
             locator = root.locator(_playwright_css(normal_rows))

@@ -88,7 +88,7 @@ def _tagged_members(generation):
 
 def remaining_members():
     """Run boundary only. Never sweep a generation on a journey/action timeout."""
-    if not enabled() or _guard is None:
+    if not enabled():
         return set()
     members = _tagged_members(_generation)
     try:
@@ -303,6 +303,11 @@ def _recover(path, last_sample=None):
                 at_recovery=sample(members),
             )
             survivors = stop(members)
+            # A service may spawn a tagged child while handling termination.
+            late = _tagged_members(generation) - survivors
+            if late:
+                survivors.update(stop(late))
+                survivors.update(_tagged_members(generation))
             report["survivors"] = sorted(p.pid for p in survivors)
             if survivors:
                 _save_observed(path, survivors)
@@ -369,8 +374,8 @@ def _publish(processes):
     if _manifest is None:
         return
     if not processes:
-        _manifest.unlink(missing_ok=True)
-        _manifest.with_suffix(".observed").unlink(missing_ok=True)
+        # An empty local snapshot cannot disprove ownership of a reparented
+        # descendant. Only verified run cleanup may remove the recovery data.
         return
     record = dict(
         owner=_identity(psutil.Process()),
@@ -407,31 +412,37 @@ def retire_idle_guard():
     """Called with launch and ownership locks held after verified cleanup."""
     global _guard
     guard = _guard
-    if guard is None:
+    if not enabled():
         return True
-    if _manifest.exists():
-        # Empty ownership was not successfully published. Keep protection.
+    if _manifest.exists() and _members(json.loads(_manifest.read_text()), expand=False):
         return False
     try:
-        # Wake select even if a fork inherited another copy of the write end.
-        # With no manifest the observer exits without attempting recovery.
-        if not guard.stdin.closed:
+        # Keep the manifest available for startup recovery until verification
+        # succeeds. A byte distinguishes planned retirement from owner death.
+        if guard is not None and not guard.stdin.closed:
             try:
                 os.write(guard.stdin.fileno(), b"q")
             except BrokenPipeError:
                 pass
             finally:
                 guard.stdin.close()
-        try:
-            guard.wait(timeout=0.5)
-        except subprocess.TimeoutExpired:
-            # Only our own idle Popen child, never a browser or another Node.
-            guard.kill()
-            guard.wait(timeout=0.5)
-        # A sample may have finished writing after the empty publication.
+        if guard is not None:
+            try:
+                guard.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                # Only our own idle Popen child, never a browser or another Node.
+                guard.kill()
+                guard.wait(timeout=0.5)
+            _guard = None
+        # Consume even a final observation written during retirement. Never
+        # claim success or discard recovery evidence if a process survived.
+        late = remaining_members()
+        if late:
+            publish(late)
+            return False
+        _manifest.unlink(missing_ok=True)
         _manifest.with_suffix(".observed").unlink(missing_ok=True)
         _manifest.with_suffix(".observing").unlink(missing_ok=True)
-        _guard = None
         return True
     except (OSError, subprocess.TimeoutExpired):
         _LOG.exception("Could not retire idle browser watcher")
@@ -459,7 +470,11 @@ def _watch(path, parent_pid):
             pass
         # A forked worker may have inherited a copy of the pipe. Check the
         # parent as well, so that worker cannot keep a dead Node's watcher idle.
-        if os.getppid() != parent_pid or select.select([sys.stdin], [], [], 2)[0]:
+        if os.getppid() != parent_pid:
+            break
+        if select.select([sys.stdin], [], [], 2)[0]:
+            if os.read(sys.stdin.fileno(), 1) == b"q":
+                return True
             break
     # The pipe can close slightly before the kernel marks the Node dead.
     try:

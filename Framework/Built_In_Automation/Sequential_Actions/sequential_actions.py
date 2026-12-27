@@ -187,7 +187,10 @@ class _ActionTimeoutWorker:
 def _force_kill_hung_browser_sessions(target):
     """Interrupt only the browser actually accessed by the expired action."""
     try:
-        browser_processes.interrupt_browser(target)
+        if browser_processes.interrupt_browser(target):
+            native = sys.modules.get("Framework.Built_In_Automation.Web.Selenium.BuiltInFunctions")
+            if native is not None:
+                native.discard_interrupted_driver(target)
     except Exception as error:
         CommonUtil.ExecLog(MODULE_NAME, f"Browser recovery failed: {error}", 3)
 

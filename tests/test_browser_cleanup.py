@@ -218,12 +218,14 @@ def deployment(node, monkeypatch, tmp_path):
 
     monkeypatch.setattr(processes, "stop_remaining", verify)
 
-    def deliver(case, mode=False, selection=("TEST-1", "TEST-2")):
+    def deliver(case, mode=False, selection=("TEST-1", "TEST-2"), run_id="run"):
         return main.main(
             {},
             [
                 {
-                    "run_id": "run",
+                    "run_id": run_id,
+                    "debug_clean": "NO",
+                    "debug_steps": [],
                     "server_version": "8",
                     "device_info": None,
                     "team_id": 1,
@@ -802,6 +804,7 @@ def test_real_selenium_deadline_spares_retained_sibling(chrome, node):
         node.get_driver().get(f"data:text/html,<title>{name}</title>")
         node.get_driver().execute_script("console.error(arguments[0])", "log-" + name)
     actions.write_browser_logs()
+    interrupted = node.selenium_details["b"]
     streams = [d["logs"]._files["browser"] for d in node.selenium_details.values()]
     owned = processes.snapshot()
 
@@ -815,7 +818,15 @@ def test_real_selenium_deadline_spares_retained_sibling(chrome, node):
         "log-a" in r["message"]
         for r in node.selenium_details["a"]["driver"].get_log("browser")
     )
-    assert not processes._live({node.selenium_details["b"]["process"]})
+    assert not processes._live({interrupted["process"]})
+    assert "b" not in node.selenium_details and streams[1].closed
+    main.shared.shared_variables["action_timeout"] = 10
+    assert node.Go_To_Link([
+        ("go to link", "selenium action", "data:text/html,<title>reopened</title>"),
+    ]) == "passed"
+    assert node.get_driver().title == "reopened"
+    assert node.selenium_details["b"]["driver"] is not interrupted["driver"]
+    assert node.selenium_details["a"]["driver"].title == "a"
     main.cleanup_driver_instances()
     assert all(stream.closed for stream in streams)
     assert owned and not processes._live(owned)
@@ -1017,3 +1028,93 @@ def test_attribute_list_extracts_one_column_at_a_time(
         == "passed"
     )
     assert main.shared.shared_variables["items"] == expected
+
+
+@pytest.mark.parametrize("backend", ["selenium", "playwright"])
+def test_saved_elements_are_private_to_real_journeys(chrome, node, monkeypatch, backend):
+    from Framework.Built_In_Automation.Shared_Resources import LocateElement as loc
+
+    saved = threading.Event()
+    ready = threading.Barrier(2)
+    tokens = {}
+
+    def journey(index):
+        if backend == "selenium":
+            assert node.Open_Browser("ChromeHeadless", chrome) == "passed"
+            driver = node.get_driver()
+            driver.get(f"data:text/html,<button>test{index}</button>")
+        else:
+            driver = pw._launch([])["page"]
+            driver.set_content(f"<button>test{index}</button>")
+        # Serialize the two saves so that this test isolates storage from lookup.
+        if index:
+            assert saved.wait(15)
+        element = loc.Get_Element(
+            [("css", "element parameter", "button"), ("saved_el", "save parameter", "yes")],
+            driver, element_wait=2,
+        )
+        assert element != "zeuz_failed"
+        main.shared.Set_Shared_Variables("bundle", {"nested": [element]}, print_variable=False)
+        main.shared.Set_Shared_Variables(f"plain_{index}", [index], print_variable=False)
+        tokens[index] = main.shared.parse_variable("saved_el")
+        saved.set()
+        ready.wait(timeout=15)
+        assert main.CommonUtil.ZeuZ_map_code_decoder(tokens[index]) is element
+        peer_token = tokens[1 - index]
+        assert main.CommonUtil.ZeuZ_map_code_decoder(peer_token) == peer_token
+        assert main.shared.Get_Shared_Variables("saved_el") is element
+        assert main.shared.Get_Shared_Variables("bundle")["nested"][0] is element
+        assert loc.Get_Element([("", "get parameter", "%|saved_el|%")], driver) is element
+        return "passed", []
+
+    monkeypatch.setattr(actions, "Run_Sequential_Actions", journey)
+    with ThreadPoolExecutor(2) as pool:
+        assert list(pool.map(actions._run_performance_journey, [0, 1])) == [("passed", [])] * 2
+    assert not {"saved_el", "bundle"}.intersection(main.shared.shared_variables)
+    assert all(main.shared.shared_variables[f"plain_{i}"] == [i] for i in range(2))
+
+
+def test_simultaneous_native_lookups_use_their_own_driver(chrome, node, monkeypatch):
+    from Framework.Built_In_Automation.Shared_Resources import LocateElement as loc
+
+    barrier = threading.Barrier(2)
+    lookup = loc._get_xpath_or_css_element
+
+    def overlap(*args, **kwargs):
+        barrier.wait(timeout=15)
+        return lookup(*args, **kwargs)
+
+    def journey(index):
+        assert node.Open_Browser("ChromeHeadless", chrome) == "passed"
+        driver = node.get_driver()
+        driver.get(f"data:text/html,<button>test{index}</button>")
+        element = loc.Get_Element([("css", "element parameter", "button")], driver, element_wait=2)
+        text = element.text
+        barrier.wait(timeout=15)
+        assert text == f"test{index}"
+        return "passed", []
+
+    monkeypatch.setattr(loc, "_get_xpath_or_css_element", overlap)
+    monkeypatch.setattr(actions, "Run_Sequential_Actions", journey)
+    with ThreadPoolExecutor(2) as pool:
+        assert list(pool.map(actions._run_performance_journey, [0, 1])) == [("passed", [])] * 2
+
+
+def test_debug_login_stays_in_its_run(deployment, chrome, monkeypatch):
+    _, deliver = deployment
+    cookies = []
+
+    def visit(_):
+        context = pw._launch([])["context"]
+        cookies.append([cookie["value"] for cookie in context.cookies()])
+        if len(cookies) == 1:
+            context.add_cookies([{"name": "login", "value": "debug", "url": "https://example.test/"}])
+        return "passed"
+
+    visit._zeuz_thread_affine = True
+    monkeypatch.setattr(main, "run_test_case", lambda *args: actions._run_action_with_timeout(visit, []))
+    assert deliver("TEST-1", run_id="debug-1") == "pass"
+    main.finish_browser_run()
+    assert deliver("TEST-2", run_id="debug-1") == "pass"
+    assert deliver("TEST-2", run_id="other") == "pass"
+    assert cookies == [[], ["debug"], []]

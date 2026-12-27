@@ -5,6 +5,7 @@ import json
 import tempfile
 import threading
 import time
+from collections import deque
 from contextlib import contextmanager
 
 from Framework.Utilities import browser_processes
@@ -30,6 +31,9 @@ class DriverLogs:
         # A stalled WebDriver command must never block timeout cleanup.
         self._read_lock = threading.Lock()
         self._poll = None
+        # One outstanding poll per driver. A late console batch is consumed
+        # on the next caller thread, separately from the destructive raw read.
+        self._console = deque()
         self._lock = threading.Lock()
         self._closed = False
         self._files = {}
@@ -39,10 +43,11 @@ class DriverLogs:
         driver.get_log = self.get_log
 
     def flush(self, write_console, warn, *, force):
+        if self._poll is not None and self._poll.is_alive():
+            return
+        self._report_console(write_console)
         now = time.monotonic()
         if not force and now < self._next_read:
-            return
-        if self._poll is not None and self._poll.is_alive():
             return
         budget = browser_processes.log_timeout()
         if budget <= 0:
@@ -50,11 +55,10 @@ class DriverLogs:
         self._next_read = now + 2
         # Only WebDriver I/O runs off-thread. Keep report writes on the calling
         # journey, and never schedule more reads behind a stalled one.
-        messages = []
         errors = []
         expired = threading.Event()
         self._poll = threading.Thread(
-            target=self._collect, args=(messages, errors, expired),
+            target=self._collect, args=(write_console is not None, errors, expired),
             name="zeuz_log_poll", daemon=True,
         )
         self._poll.start()
@@ -64,10 +68,18 @@ class DriverLogs:
             warn("WebDriver log read exceeded its diagnostic timeout", 2)
         for message in errors:
             warn(message, 2)
-        if write_console is not None and messages:
-            write_console(messages[0])
+        self._report_console(write_console)
 
-    def _collect(self, messages, errors, expired):
+    def _report_console(self, write_console):
+        while self._console:
+            try:
+                batch = self._console.popleft()
+            except IndexError:  # Concurrent close.
+                return
+            if write_console is not None:
+                write_console(batch)
+
+    def _collect(self, report, errors, expired):
         for kind in ("browser", "performance"):
             if expired.is_set():
                 return
@@ -75,8 +87,10 @@ class DriverLogs:
                 continue
             try:
                 rows = self.drain(kind)
-                if kind == "browser" and rows:
-                    messages.append(rows)
+                if report and kind == "browser" and rows:
+                    with self._lock:
+                        if not self._closed:
+                            self._console.append(rows)
             except Exception as error:
                 errors.append(f"Unable to collect WebDriver {kind} logs: {type(error).__name__}")
 
@@ -164,6 +178,7 @@ class DriverLogs:
             del driver.get_log
         with self._lock:
             self._closed = True
+            self._console.clear()
             for kind in list(self._files):
                 self._clear(kind)
             self._pending.clear()

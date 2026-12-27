@@ -875,9 +875,11 @@ def cleanup_driver_instances(*, include_appium=True):
         raise BrowserCleanupError(message)
 
 
-def finish_browser_run():
-    """Also used on CANCEL/DONE if the last selected case was never delivered."""
+def finish_browser_run(*, changing_run=False):
+    """Retain interactive debug sessions only within their own RunID."""
     global _retained_run_id
+    if not changing_run and _retained_run_id and _retained_run_id.lower().startswith("debug"):
+        return
     if _retained_run_id is not None:
         cleanup_driver_instances(include_appium=_auto_teardown_at_run_end())
         if node_health.stuck_threads():
@@ -2019,10 +2021,9 @@ def main(device_dict, all_run_id_info):
             run_id_info["base_path"] = ConfigModule.get_config_value("Advanced Options", "_file_upload_path")
             run_id = run_id_info["run_id"]
             if _retained_run_id is not None and _retained_run_id != run_id:
-                finish_browser_run()
+                finish_browser_run(changing_run=True)
             first_delivery = _retained_run_id is None
-            if not run_id.lower().startswith("debug"):
-                _retained_run_id = run_id
+            _retained_run_id = run_id
             final_payload = _payload_contains_selected_test_case(run_id_info, -1)
             server_version = run_id_info["server_version"]
 

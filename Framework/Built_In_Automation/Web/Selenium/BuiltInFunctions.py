@@ -767,6 +767,39 @@ def _quit_driver(detail):
             detail["logs"].close(driver)
 
 
+def discard_interrupted_driver(process):
+    """Forget only the terminated service, even if its ID was already reused."""
+    session = _session()
+    with _session_lock:
+        match = next(((key, detail) for key, detail in session.selenium_details.items()
+                      if detail.get("process") == process), None)
+        if match is None:
+            return
+        key, detail = match
+        del session.selenium_details[key]
+        driver = detail["driver"]
+        if session.selenium_driver is driver:
+            # Retain the logical ID so the next implicit navigation relaunches
+            # this browser instead of navigating an unrelated live sibling.
+            session.selenium_driver = None
+            if Shared_Resources.Get_Shared_Variables("zeuz_active_browser_backend", log=False) == "selenium":
+                Shared_Resources.Remove_From_Shared_Variables("zeuz_active_browser_backend")
+        for alias in ("selenium_driver", "common_driver"):
+            if Shared_Resources.Get_Shared_Variables(alias, log=False) is driver:
+                Shared_Resources.Remove_From_Shared_Variables(alias)
+        if getattr(CommonUtil, "screen_capture_driver", None) is driver:
+            CommonUtil.screen_capture_driver = None
+        owners = Shared_Resources.Get_Shared_Variables("zeuz_browser_backends", log=False)
+        if isinstance(owners, dict) and owners.get(key) == "selenium":
+            owners.pop(key)
+    # The service has already exited. Release client resources and log files
+    # without making this dead ID a pending quit that blocks a new launch.
+    try:
+        _quit_driver(detail)
+    except Exception as error:
+        CommonUtil.ExecLog(MODULE_NAME, f"Interrupted WebDriver shutdown: {error}", 2)
+
+
 def flush_driver_logs(driver, write_console, *, force):
     """Only inspect drivers owned by the calling journey, including inactive IDs at step end."""
     session = _session()
@@ -1269,10 +1302,10 @@ def Go_To_Link(dataset: Dataset) -> ReturnType:
                 )
 
         if not driver_id:
-            if len(selenium_details.keys()) == 0:
-                driver_id = "default"
-            elif current_driver_id is not None:
+            if current_driver_id is not None:
                 driver_id = current_driver_id
+            elif not selenium_details:
+                driver_id = "default"
             else:
                 driver_id = list(selenium_details.keys())[0]
 

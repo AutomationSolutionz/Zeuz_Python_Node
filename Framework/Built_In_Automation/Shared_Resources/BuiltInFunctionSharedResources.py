@@ -38,6 +38,34 @@ _BROWSER_KEYS = frozenset({
 _browser_local = threading.local()
 
 
+def _contains_browser_handle(value, seen=None):
+    """Recognize native and Playwright objects without importing optional backends."""
+    if isinstance(value, (str, bytes, int, float, bool, type(None))):
+        return False
+    if isinstance(value, (list, tuple, set, frozenset, dict)):
+        if seen is None:
+            seen = set()
+        if id(value) in seen:
+            return False
+        seen.add(id(value))
+        if isinstance(value, dict):
+            return any(_contains_browser_handle(k, seen) or _contains_browser_handle(v, seen)
+                       for k, v in value.items())
+        return any(_contains_browser_handle(item, seen) for item in value)
+    return any(cls.__module__.startswith(("selenium.webdriver.", "playwright.", "appium.webdriver."))
+               for cls in type(value).__mro__)
+
+
+def _write_store(key, value, *, mutate=False):
+    store = _variables_for(key)
+    if store is shared_variables and browser_processes.parallel() and _contains_browser_handle(value):
+        store = _browser_local.__dict__.setdefault("private", {})
+        if mutate and key in shared_variables:
+            # Never append a handle into a container still visible to peers.
+            store[key] = copy.copy(shared_variables[key])
+    return store
+
+
 def _variables_for(key):
     if browser_processes.parallel():
         if key in getattr(_browser_local, "private", {}):
@@ -135,7 +163,7 @@ def Set_Shared_Variables(
                     return "zeuz_failed"
 
             # Good to proceed
-            _variables_for(key)[key] = value
+            _write_store(key, value)[key] = value
             if key.startswith("zeuz_session_"):
                 CommonUtil.global_var[key] = shared_variables["run_id"]
             if key in CommonUtil.zeuz_disable_var_print.keys():
@@ -198,9 +226,10 @@ def Set_List_Shared_Variables(list_name, key, value, protected=False):
                     )
                     return "zeuz_failed"
 
+            store = _write_store(list_name, value, mutate=True)
             # Good to proceed
-            if list_name in shared_variables:
-                shared_variables[list_name][key] = value
+            if list_name in store:
+                store[list_name][key] = value
 
                 # Try to get a pretty print.
                 CommonUtil.prettify(key, value)
@@ -216,8 +245,8 @@ def Set_List_Shared_Variables(list_name, key, value, protected=False):
                 )
                 return "passed"
             else:  # create dict if now available
-                shared_variables[list_name] = collections.OrderedDict()
-                shared_variables[list_name][key] = value
+                store[list_name] = collections.OrderedDict()
+                store[list_name][key] = value
 
                 # Try to get a pretty print.
                 CommonUtil.prettify(key, value)
@@ -257,22 +286,23 @@ def Append_List_Shared_Variables(key, value, protected=False, value_as_list=Fals
                 )
                 return "zeuz_failed"
 
+        store = _write_store(key, value, mutate=True)
         # Create list if non-existent
-        if not key in shared_variables:
+        if not key in store:
             CommonUtil.ExecLog(sModuleInfo, "Creating new list", 0)
-            shared_variables[key] = []
+            store[key] = []
 
         if (
-            key in shared_variables and shared_variables[key] == {}
+            key in store and store[key] == {}
         ):  # if initialized as a dict through "Initialize List" action, convert it to list
-            shared_variables[key] = []
+            store[key] = []
 
         # Append list
-        shared_variables[key].append(value)
+        store[key].append(value)
         CommonUtil.ExecLog(
             sModuleInfo,
             "Appending list %s with %s. Now is: %s"
-            % (str(key), str(value), str(shared_variables[key])),
+            % (str(key), str(value), str(store[key])),
             0,
         )
         return "passed"
@@ -307,20 +337,21 @@ def Append_Dict_Shared_Variables(key, value, protected=False, parent_dict=""):
                 )
                 return "zeuz_failed"
 
+        store = _write_store(parent_dict or key, value, mutate=True)
         if parent_dict == "":
             # Create list if non-existent
-            if not key in shared_variables:
+            if not key in store:
                 CommonUtil.ExecLog(sModuleInfo, "Creating new dict", 0)
-                shared_variables[key] = collections.OrderedDict()
+                store[key] = collections.OrderedDict()
             for k in value:
                 # Append list
-                shared_variables[key][k] = value[k]
+                store[key][k] = value[k]
         else:
             # Create list if non-existent
-            if not parent_dict in shared_variables:
+            if not parent_dict in store:
                 CommonUtil.ExecLog(sModuleInfo, "Creating new dict", 0)
-                shared_variables[parent_dict] = collections.OrderedDict()
-            shared_variables[parent_dict][key] = value
+                store[parent_dict] = collections.OrderedDict()
+            store[parent_dict][key] = value
 
         return "passed"
 
@@ -352,8 +383,9 @@ def Get_List_from_Shared_Variables(list_name):
         if list_name == "" or list_name == None:  # if input is invalid
             return "zeuz_failed"
         else:
-            if list_name in shared_variables:
-                value = shared_variables[list_name]
+            store = _variables_for(list_name)
+            if list_name in store:
+                value = store[list_name]
 
                 # Try to get a pretty print.
                 # CommonUtil.prettify(list_name, value)
@@ -551,9 +583,12 @@ def generate_zeuz_code_if_not_json_obj(val):
     except:
         while True:
             code = "#ZeuZ_map_code#" + ''.join(random.choices(string.ascii_letters + string.digits + '!#$%&()*+,-./:;<=>?@[]^_`{|}~', k=15))
-            if code not in CommonUtil.ZeuZ_map_code:
+            if code not in CommonUtil.ZeuZ_map_code and code not in CommonUtil.browser_map_codes.__dict__:
                 break
-        CommonUtil.ZeuZ_map_code[code] = val
+        if browser_processes.parallel() and _contains_browser_handle(val):
+            CommonUtil.browser_map_codes.__dict__[code] = val
+        else:
+            CommonUtil.ZeuZ_map_code[code] = val
         return code 
 
 def parse_variable(name):
@@ -715,6 +750,9 @@ def parse_variable(name):
             eval_context['secret'] = secret
             
             val = eval(name, eval_context)
+            if browser_processes.parallel() and _contains_browser_handle(val):
+                # Sync browser objects cannot be deep-copied for variable logging.
+                return generate_zeuz_code_if_not_json_obj(val)
             val_to_print = copy.deepcopy(val)
 
             for each_var in CommonUtil.zeuz_disable_var_print.keys():
@@ -1471,6 +1509,7 @@ def _plain_data(value, seen=None):
 def clear_journey_variables():
     # Break function -> globals -> function cycles as soon as this worker retires.
     getattr(_browser_local, "namespace", {}).clear()
+    CommonUtil.browser_map_codes.__dict__.clear()
     _browser_local.__dict__.clear()
 
 

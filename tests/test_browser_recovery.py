@@ -558,7 +558,10 @@ time.sleep(25)
     )
     child = None
     try:
-        recovery.publish({psutil.Process(service.pid)})
+        monkeypatch.setattr(processes, "_roots", set())
+        monkeypatch.setattr(processes, "_owned", set())
+        monkeypatch.setattr(processes, "_restarting", threading.Event())
+        processes.track(service)
         service.stdin.write("launch\n")
         service.stdin.flush()
         child = psutil.Process(int(service.stdout.readline()))
@@ -570,8 +573,13 @@ time.sleep(25)
         service.kill()
         service.wait(timeout=3)
         assert child in recovery.remaining_members()
-        assert not recovery.stop(recovery.remaining_members())
-        assert not recovery.live({child})
+        # Run cleanup takes this snapshot before calling stop_remaining.
+        assert not processes.snapshot()
+        assert child in recovery.remaining_members()
+        processes._restarting.set()  # No framework logging during recovery.
+        assert processes.stop_remaining()
+        assert not recovery.live({child}) and recovery.guard_pid() is None
+        assert not list(registry.glob("owner-*"))
     finally:
         service.kill()
         service.wait()
@@ -581,3 +589,36 @@ time.sleep(25)
         if recovery._guard:
             recovery._guard.stdin.close()
             recovery._guard.wait(timeout=5)
+
+
+def test_late_tagged_child_and_retry_without_watcher(registry, monkeypatch):
+    monkeypatch.setattr(processes, "_roots", set())
+    monkeypatch.setattr(processes, "_owned", set())
+    monkeypatch.setattr(processes, "_restarting", threading.Event())
+    processes._restarting.set()
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    member = psutil.Process(child.pid)
+    scans = []
+
+    def tagged(generation):
+        assert generation == recovery._generation
+        scans.append(generation)
+        # The initial discovery misses this child, which appears while its
+        # service is shutting down. A retry must work even after retirement.
+        return recovery.live({member}) if len(scans) > 1 else set()
+
+    monkeypatch.setattr(recovery, "_tagged_members", tagged)
+    root = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        processes.track(root)
+        assert processes.stop_remaining()
+        assert not recovery.live({member}) and recovery.guard_pid() is None
+        child.wait(timeout=3)
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        member = psutil.Process(child.pid)
+        assert processes.stop_remaining()
+        assert not recovery.live({member})
+    finally:
+        for proc in (root, child):
+            proc.kill()
+            proc.wait(timeout=3)

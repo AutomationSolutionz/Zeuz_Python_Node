@@ -522,3 +522,34 @@ def test_stalled_bridge_diagnostics_cannot_interrupt_native_action(native, monke
             logs._poll.join(4)
     assert bridge_driver.get_log("browser")[0]["message"] == "retained"
     logs.close(bridge_driver)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_late_console_batch_is_reported_once_and_preserves_raw_read(monkeypatch, enabled):
+    release = threading.Event()
+    reports, warnings = [], []
+
+    class Slow(Driver):
+        def get_log(self, kind):
+            assert release.wait(5)
+            return super().get_log(kind)
+
+    driver = Slow()
+    logs = driver_logs.DriverLogs(driver, {})
+    monkeypatch.setattr(driver_logs.browser_processes, "log_timeout", lambda: 0.05)
+    try:
+        driver.emit("browser", "late")
+        logs.flush(reports.extend if enabled else None, lambda msg, _: warnings.append(msg), force=True)
+        assert warnings and not reports
+        release.set()
+        logs._poll.join(3)
+        driver.emit("browser", "next")
+        logs.flush(reports.extend, pytest.fail, force=True)
+        logs.flush(reports.extend, pytest.fail, force=True)
+        expected = ["late", "next"] if enabled else ["next"]
+        assert [r["message"] for r in reports] == expected
+        assert [r["message"] for r in driver.get_log("browser")] == ["late", "next"]
+        assert driver.get_log("browser") == []
+    finally:
+        release.set()
+        logs.close(driver)

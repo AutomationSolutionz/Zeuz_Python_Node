@@ -254,11 +254,13 @@ def to_unicode(obj, encoding="utf-8"):
 
 
 ZeuZ_map_code = {}
+# Temporary substitution tokens for browser handles must stay with their journey.
+browser_map_codes = threading.local()
 
 
 def ZeuZ_map_code_decoder(val):
-    if type(val) == str and val.startswith("#ZeuZ_map_code#") and val in ZeuZ_map_code:
-        return ZeuZ_map_code[val]
+    if type(val) == str and val.startswith("#ZeuZ_map_code#"):
+        return browser_map_codes.__dict__.get(val, ZeuZ_map_code.get(val, val))
     return val
 
 
@@ -283,9 +285,7 @@ def parse_value_into_object(val):
                 val = json.loads(val)
             except:
                 try:
-                    if val.startswith("#ZeuZ_map_code#") and val in ZeuZ_map_code:
-                        #ToDo: find a way to convert the datatype to str or list
-                        val = ZeuZ_map_code[val]
+                    val = ZeuZ_map_code_decoder(val)
                 except:
                     pass
     return val
