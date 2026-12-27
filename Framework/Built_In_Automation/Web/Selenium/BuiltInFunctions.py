@@ -30,7 +30,7 @@ sys.path.append("..")
 from selenium import webdriver
 
 if "linux" in platform.system().lower():
-    from xvfbwrapper import Xvfb
+    from Framework.Utilities.browser_processes import Xvfb
 from webdriver_manager.chrome import ChromeDriverManager
 from webdriver_manager.firefox import GeckoDriverManager
 from webdriver_manager.microsoft import IEDriverManager
@@ -604,7 +604,6 @@ def _ensure_display(callback):
         try:
             vdisplay = Xvfb(width=1920, height=1080, colordepth=16)
             vdisplay.start()
-            browser_processes.track(vdisplay.proc, shared=True)
             x11_utils.remember_xvfb(vdisplay.proc.pid, vdisplay.new_display)
         except:
             CommonUtil.ExecLog(
@@ -829,6 +828,12 @@ def _register_driver(driver_id, debug_port=None, *, driver=None, log_capabilitie
         driver = session.selenium_driver
     try:
         root = browser_processes.track_driver(driver)
+        previous = session.selenium_details.get(driver_id)
+        if previous and previous["driver"] is not driver:
+            if _close_session(session, driver_id, allow_retry=True, replacing=True) != "passed":
+                from .. import browser_sessions
+                browser_sessions.restore_active()
+                raise RuntimeError(f"Failed to close previous driver '{driver_id}'")
         with _session_lock:
             browser_processes.check_launch()
             if driver_id in pending_quits(session):
@@ -851,11 +856,6 @@ def _register_driver(driver_id, debug_port=None, *, driver=None, log_capabilitie
         browser_processes.close_with_timeout(driver.quit, "Discard late WebDriver")
         raise
     browser_processes.using_browser(root)
-    if previous is not None and previous["driver"] is not driver:
-        try:
-            _quit_driver(previous)
-        except Exception as error:
-            CommonUtil.ExecLog(MODULE_NAME, f"Unable to close previous driver '{driver_id}': {error}", 2)
 
 
 @logger
@@ -3595,7 +3595,7 @@ def _close_sessions(driver_id):
     return _close_session(_session(), driver_id, allow_retry=True)
 
 
-def _close_session(session, requested="", *, allow_retry=False):
+def _close_session(session, requested="", *, allow_retry=False, replacing=False):
     normal = session is sys.modules[__name__]
     if normal and not requested:
         try:
@@ -3634,7 +3634,7 @@ def _close_session(session, requested="", *, allow_retry=False):
         if not details and not pending:
             _parallel_sessions.pop(id(session), None)
 
-    if normal and not details and not pending and not _parallel_sessions:
+    if normal and not replacing and not details and not pending and not _parallel_sessions:
         try:
             _stop_vdisplay()
         except Exception as error:

@@ -101,7 +101,7 @@ class DriverLogs:
             if kind == "performance" and not self.performance:
                 continue
             try:
-                rows = self.drain(kind)
+                rows = self.drain(kind, origin, expired)
                 if writer is not None and kind == "browser" and rows:
                     with self._lock:
                         if not self._closed and origin is _report:
@@ -109,13 +109,16 @@ class DriverLogs:
             except Exception as error:
                 errors.append(f"Unable to collect WebDriver {kind} logs: {type(error).__name__}")
 
-    def drain(self, kind):
+    def drain(self, kind, origin=None, expired=None):
         with self._read_lock:
             # A failed disk write must not lose the batch we already removed
             # from WebDriver. Leave subsequent events there until a raw read.
             with self._lock:
                 if self._closed or kind in self._pending:
                     return []
+            # A raw read can outlast both the poll budget and the original case.
+            if expired is not None and (expired.is_set() or origin is not _report):
+                return []
             rows = self._read(kind)
             if not rows:
                 return []
@@ -125,25 +128,34 @@ class DriverLogs:
         with self._lock:
             if self._closed:
                 return []
+            # The reader owns this file while writing. Close never waits for gzip.
+            stream = self._files.pop(kind, None)
+        try:
+            if stream is None:
+                stream = tempfile.TemporaryFile()
+            start = stream.seek(0, 2)
             try:
-                if kind not in self._files:
-                    self._files[kind] = tempfile.TemporaryFile()
-                stream = self._files[kind]
-                start = stream.seek(0, 2)
-                try:
-                    with gzip.GzipFile(
-                        fileobj=stream, mode="wb", compresslevel=1
-                    ) as batch:
-                        for row in rows:
-                            batch.write(json.dumps(row).encode() + b"\n")
-                    stream.flush()
-                except Exception:
-                    stream.truncate(start)
-                    raise
+                with gzip.GzipFile(fileobj=stream, mode="wb", compresslevel=1) as batch:
+                    for row in rows:
+                        batch.write(json.dumps(row).encode() + b"\n")
+                stream.flush()
             except Exception:
-                self._pending[kind] = rows
+                stream.truncate(start)
                 raise
-            return rows
+        except Exception:
+            with self._lock:
+                if not self._closed:
+                    self._pending[kind] = rows
+            raise
+        finally:
+            if stream is not None:
+                with self._lock:
+                    if not self._closed:
+                        self._files[kind] = stream
+                        stream = None
+                if stream is not None:
+                    stream.close()
+        return rows
 
     @contextmanager
     def entries(self, log_type):
@@ -176,16 +188,13 @@ class DriverLogs:
                 return list(rows)
             return rows
 
-    def _clear(self, kind):
-        self._pending.pop(kind, None)
-        stream = self._files.pop(kind, None)
+    def discard_performance(self):
+        # Serialize with the writer so an old batch cannot return after discard.
+        with self._read_lock, self._lock:
+            self._pending.pop("performance", None)
+            stream = self._files.pop("performance", None)
         if stream is not None:
             stream.close()
-
-    def discard_performance(self):
-        # Avoid deserializing a long session's backlog just to discard it.
-        with self._lock:
-            self._clear("performance")
 
     def close(self, driver):
         # Break the driver -> get_log -> original bound method -> driver cycle.
@@ -194,6 +203,7 @@ class DriverLogs:
         with self._lock:
             self._closed = True
             self._console.clear()
-            for kind in list(self._files):
-                self._clear(kind)
+            files, self._files = self._files, {}
             self._pending.clear()
+        for stream in files.values():
+            stream.close()

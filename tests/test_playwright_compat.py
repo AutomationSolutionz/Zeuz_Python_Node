@@ -368,7 +368,7 @@ def test_backend_routing(monkeypatch):
             "selenium action",
             [("driver_id", "optional parameter", "web")],
         )
-        == "playwright action"
+        == "selenium action"
     )
 
 

@@ -299,9 +299,8 @@ prior.wait(timeout=3)
 assert processes.stop_remaining()
 assert recovery.guard_pid() is None
 if sys.platform.startswith("linux") and shutil.which("Xvfb"):
-    display = subprocess.Popen(["Xvfb", "-displayfd", "1", "-nolisten", "tcp"], stdout=subprocess.PIPE)
-    processes.track(display, shared=True)
-    os.environ["DISPLAY"] = ":" + display.stdout.readline().decode().strip()
+    display = processes.Xvfb(1280, 720, 24)
+    display.start()
 opts = webdriver.ChromeOptions()
 opts.binary_location = binary
 service = processes.ChromeService(executable_path=driver_bin)
@@ -367,8 +366,7 @@ if backend == "playwright":
     browser.close()
     pw.stop()
 if "display" in globals():
-    display.terminate()
-    display.wait(timeout=3)
+    display.stop()
 assert processes.stop_remaining()
 assert recovery.guard_pid() is None
 """
@@ -655,37 +653,41 @@ def test_restart_deadline_includes_launch_lock(monkeypatch):
     thread.join(2)
 
 
-@pytest.mark.skipif(not shutil.which("chromedriver"), reason="requires ChromeDriver")
+@pytest.mark.parametrize("service", ["chromedriver", "Xvfb"])
 @pytest.mark.parametrize("registered", [True, False])
-def test_first_service_crash_before_readiness(registry, registered):
-    """The tag is recoverable even before Popen returns to Selenium."""
+def test_first_service_crash_before_readiness(registry, registered, service):
+    """A crash on either side of registration must leave a recoverable identity."""
+    if not shutil.which(service):
+        pytest.skip(f"requires {service}")
     script = """
 import sys, time, json
 from pathlib import Path
 from Framework.Utilities import browser_recovery as rec, browser_processes as bp
 
 rec.start(Path(sys.argv[1]))
-if sys.argv[3] == 'before':
-    def pause(process):
-        print(json.dumps([process.pid, rec.guard_pid() is not None, []]), flush=True)
-        time.sleep(30)
-    bp.track = pause
+track = bp.track
+def pause(process, **kwargs):
+    armed = rec._manifest.exists() and rec.guard_pid() is not None
+    if sys.argv[3] == "after":
+        track(process, **kwargs)
+    members = json.loads(rec._manifest.read_text())["members"] if rec._manifest.exists() else []
+    print(json.dumps([process.pid, armed, members]), flush=True)
+    time.sleep(30)
 
-class SlowService(bp.ChromeService):
-    def _start_process(self, path):
-        self.armed = rec._manifest.exists() and rec.guard_pid() is not None
-        super()._start_process(path)
-
-    def is_connectable(self):
-        identities = json.loads(rec._manifest.read_text())['members'] if rec._manifest.exists() else []
-        print(json.dumps([self.process.pid, self.armed, identities]), flush=True)
-        time.sleep(30)
-        return True
-
-SlowService(executable_path=sys.argv[2]).start()
+bp.track = pause
+if Path(sys.argv[2]).name == "Xvfb":
+    # Readiness must never start before registration.
+    from types import SimpleNamespace
+    bp.select = SimpleNamespace(select=lambda *args: sys.exit(2))
+    bp.Xvfb(800, 600, 16).start()
+else:
+    class SlowService(bp.ChromeService):
+        def is_connectable(self):
+            sys.exit(2)
+    SlowService(executable_path=sys.argv[2]).start()
 """
     parent = subprocess.Popen(
-        [sys.executable, "-c", script, str(registry), shutil.which("chromedriver"),
+        [sys.executable, "-c", script, str(registry), shutil.which(service),
          "after" if registered else "before"],
         stdout=subprocess.PIPE, text=True,
     )
@@ -706,3 +708,23 @@ SlowService(executable_path=sys.argv[2]).start()
         parent.wait()
         if driver:
             recovery.stop({driver})
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux") or not shutil.which("Xvfb"), reason="Linux Xvfb")
+def test_displayfd_registry_verifies_display_and_restores_environment(tmp_path, monkeypatch):
+    from Framework.Utilities import x11_utils
+
+    monkeypatch.setattr(x11_utils, "_XVFB_REGISTRY", tmp_path / "displays.json")
+    monkeypatch.setenv("DISPLAY", ":9876")
+    display = processes.Xvfb(800, 600, 16)
+    display.start()
+    try:
+        pid = display.proc.pid
+        x11_utils.remember_xvfb(pid, display.new_display + 1)
+        assert x11_utils.cleanup_orphaned_xvfb() == []
+        assert display.proc.poll() is None
+        x11_utils.remember_xvfb(pid, display.new_display)
+        assert x11_utils.cleanup_orphaned_xvfb() == [pid]
+    finally:
+        display.stop()
+    assert os.environ["DISPLAY"] == ":9876"

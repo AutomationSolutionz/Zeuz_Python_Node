@@ -1097,3 +1097,43 @@ def test_debug_login_stays_in_its_run(deployment, chrome, monkeypatch):
     assert deliver("TEST-2", run_id="debug-1") == "pass"
     assert deliver("TEST-2", run_id="other") == "pass"
     assert cookies == [[], ["debug"], []]
+
+
+@pytest.mark.parametrize("backend", ["selenium", "playwright"])
+def test_real_failed_session_replacement_requires_named_retry(chrome, node, backend):
+    from Framework.Built_In_Automation.Web import browser_sessions
+
+    rows = [("driver id", "optional parameter", "web")]
+
+    def exercise(_):
+        if backend == "selenium":
+            assert node.Open_Browser("ChromeHeadless", chrome, "web") == "passed"
+            driver = node.get_driver()
+        else:
+            driver = pw._launch(rows)["selenium_bridge"]
+        service = processes.track_driver(driver)
+        quit_driver = driver.quit
+
+        def fail():
+            raise RuntimeError("quit failed")
+
+        driver.quit = fail
+        try:
+            if backend == "selenium":
+                assert node.Open_Browser("ChromeHeadless", chrome, "web") == "zeuz_failed"
+                assert node.pending_quits()["web"]["driver"] is driver
+            else:
+                assert browser_sessions.teardown(rows) == "zeuz_failed"
+                with pytest.raises(RuntimeError, match="pending teardown"):
+                    pw._launch(rows)
+                with pytest.raises(RuntimeError, match="No active"):
+                    pw.get_page()
+            assert browser_sessions.switch_browser(rows) == "zeuz_failed"
+        finally:
+            driver.quit = quit_driver
+        assert browser_sessions.teardown(rows) == "passed"
+        assert not processes._live({service})
+        return "passed"
+
+    exercise._zeuz_thread_affine = True
+    assert actions._run_action_with_timeout(exercise, []) == "passed"

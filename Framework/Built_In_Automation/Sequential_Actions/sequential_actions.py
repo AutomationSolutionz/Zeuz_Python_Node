@@ -2873,20 +2873,11 @@ def Action_Handler(_data_set, action_row, _bypass_bug=True):
         return CommonUtil.Exception_Handler(sys.exc_info())
 
 
-def _row_driver_id(data_set, default="default"):
-    for left, _middle, right in data_set:
-        if left.replace(" ", "").replace("_", "").replace("-", "").lower() in ("driverid", "drivertag"):
-            return right.strip() or default
-    return default
-
-
-def _browser_owners():
-    owners = sr.Get_Shared_Variables("zeuz_browser_backends", log=False)
-    return owners if isinstance(owners, dict) else {}
-
-
 def _route_playwright_action(action_name, action_subfield, data_set):
     """Keep old Selenium routing unless Playwright was explicitly selected."""
+    # browser_sessions resolves lifecycle actions once, after variable substitution.
+    if action_name in ("switch browser", "tear down browser", "teardown"):
+        return action_subfield
     words = action_subfield.lower().split()
     if not {"selenium", "playwright"}.intersection(words):
         return action_subfield
@@ -2898,10 +2889,6 @@ def _route_playwright_action(action_name, action_subfield, data_set):
         return re.sub("playwright", "selenium", action_subfield, flags=re.IGNORECASE)
     if action_name == "accessibility test" and "playwright" in words:
         return re.sub("playwright", "selenium", action_subfield, flags=re.IGNORECASE)
-    owners = _browser_owners()
-    selected = _row_driver_id(data_set, default="")
-    if selected in owners and action_name in ("switch browser", "tear down browser", "teardown"):
-        return re.sub("selenium|playwright", owners[selected], action_subfield, flags=re.IGNORECASE)
     if "playwright" in words or "selenium" not in words:
         return action_subfield
     try:
@@ -2913,10 +2900,7 @@ def _route_playwright_action(action_name, action_subfield, data_set):
     if action_name == "open electron app":
         return action_subfield
 
-    owners = _browser_owners()
     active = sr.Get_Shared_Variables("zeuz_active_browser_backend", log=False)
-    if action_name == "switch browser":
-        active = owners.get(_row_driver_id(data_set), "playwright")
     if active == "selenium":
         return action_subfield
     return re.sub("selenium", "playwright", action_subfield, flags=re.IGNORECASE)

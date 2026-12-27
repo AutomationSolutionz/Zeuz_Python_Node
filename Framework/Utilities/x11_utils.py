@@ -409,8 +409,17 @@ def cleanup_orphaned_xvfb():
                 if not _same_process(proc, entry.get("create_time")):
                     continue  # pid was reused by an unrelated process
                 cmdline = proc.cmdline()
-                if not cmdline or os.path.basename(cmdline[0]) != "Xvfb" or entry.get("display") not in cmdline:
+                if not cmdline or os.path.basename(cmdline[0]) != "Xvfb":
                     continue
+                display = entry.get("display")
+                if display not in cmdline:
+                    # With -displayfd the server picks its number after spawn.
+                    # Verify the exact display socket before acting on that PID.
+                    if "-displayfd" not in cmdline or not display.startswith(":"):
+                        continue
+                    path = f"/tmp/.X11-unix/X{display[1:]}"
+                    if not any(c.laddr == path for c in proc.net_connections(kind="unix")):
+                        continue
                 proc.terminate()
                 try:
                     proc.wait(timeout=5)

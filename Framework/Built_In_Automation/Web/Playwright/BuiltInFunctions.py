@@ -23,6 +23,7 @@ from Framework.Built_In_Automation.Sequential_Actions.action_declarations.playwr
 )
 from Framework.Utilities import CommonUtil, ConfigModule, browser_processes, browser_recovery
 from Framework.Utilities.CommonUtil import failed_tag_list
+from .. import browser_sessions
 from ..driver_logs import DriverLogs, performance_enabled
 
 
@@ -160,11 +161,12 @@ def _action(data_set, default=""):
     )
 
 
-def _driver_id(data_set, default=None):
-    for left, _middle, right in _rows(data_set):
-        if _key(left) in ("driverid", "drivertag"):
-            return right.strip() or "default"
-    return default or _browser_state.current_driver_id or "default"
+def _live_state(driver_id):
+    state = _browser_state.playwright_details[driver_id]
+    if state.get("retry_close"):
+        raise RuntimeError("Playwright session is pending teardown")
+    browser_processes.using_browser(state.get("process"))
+    return state
 
 
 def _state():
@@ -172,9 +174,7 @@ def _state():
         raise RuntimeError(
             "No active Playwright browser. Run 'open browser' or 'go to link' first."
         )
-    state = _browser_state.playwright_details[_browser_state.current_driver_id]
-    browser_processes.using_browser(state.get("process"))
-    return state
+    return _live_state(_browser_state.current_driver_id)
 
 
 def get_driver():
@@ -202,11 +202,8 @@ def _element(data_set, all_elements=False, root=None):
 
 
 def _set_active(driver_id):
-    state = _browser_state.playwright_details[driver_id]
-    browser_processes.using_browser(state.get("process"))
+    state = _live_state(driver_id)
     bridge = state.get("selenium_bridge")
-    if state.get("retry_close"):
-        raise RuntimeError("Playwright session is pending teardown")
     if bridge is not None:
         session = state["context"].new_cdp_session(state["page"])
         try:
@@ -500,10 +497,9 @@ def _launch(data_set):
     if "opera" in browser_name:
         raise RuntimeError("Opera is not supported by Playwright")
 
-    driver_id = _driver_id(data_set, "default")
+    driver_id = browser_sessions.target(rows)[0] or "default"
     if driver_id in _browser_state.playwright_details:
-        state = _browser_state.playwright_details[driver_id]
-        browser_processes.using_browser(state.get("process"))
+        state = _live_state(driver_id)
         page = state["page"]
         try:
             # A live request also processes close events queued while Python or
@@ -512,7 +508,9 @@ def _launch(data_set):
         except Error:
             browser, context = state["browser"], state["context"]
             if not browser.is_connected() or context not in browser.contexts:
-                _teardown(driver_id)
+                if _close_sessions(driver_id) != "passed":
+                    browser_sessions.restore_active()
+                    raise RuntimeError(f"Failed to close previous Playwright driver '{driver_id}'")
                 state = None
             elif page.is_closed():
                 pages = [page for page in context.pages if not page.is_closed()]
@@ -799,7 +797,6 @@ def _close_session(state):
 
 
 def Tear_Down_Selenium(data_set=()):
-    from .. import browser_sessions
     result = _close_sessions(browser_sessions.target(data_set)[0])
     browser_sessions.restore_active()
     return result
@@ -822,8 +819,11 @@ def _teardown(requested="", *, allow_retry=False):
             if allow_retry and state.get("retry_close"):
                 details[driver_id] = state
 
-    if _browser_state.current_driver_id not in details:
-        _browser_state.current_driver_id = next(iter(details), None)
+    active = _browser_state.current_driver_id
+    if active not in details or details[active].get("retry_close"):
+        active = next((key for key, state in details.items() if not state.get("retry_close")), None)
+        _browser_state.current_driver_id = active
+        _browser_state.playwright_page = details[active]["page"] if active is not None else None
     if not details:
         manager, _browser_state._playwright = _browser_state._playwright, None
         _browser_state.current_driver_id = _browser_state.playwright_page = None
@@ -838,7 +838,7 @@ def _teardown(requested="", *, allow_retry=False):
 
 
 def Switch_Browser(data_set):
-    driver_id = _driver_id(data_set, "default")
+    driver_id = browser_sessions.target(_rows(data_set))[0] or "default"
     if driver_id not in _browser_state.playwright_details:
         return _fail(f"Driver_id='{driver_id}' not found")
     _set_active(driver_id)

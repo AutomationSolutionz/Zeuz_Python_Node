@@ -9,6 +9,7 @@ import inspect, sys, time, collections
 import string
 import random
 import threading
+from collections.abc import MutableMapping
 from contextlib import contextmanager
 import re
 from Framework.Utilities import CommonUtil, browser_processes
@@ -1517,18 +1518,80 @@ def _pin_python_objects(value, memo, seen):
     """Copy container structure without cloning live clients, modules or functions."""
     if type(value) in (str, bytes, int, float, bool, type(None)):
         return
-    if type(value) not in (dict, list, tuple, set, frozenset):
+    if not isinstance(value, (dict, list, tuple, set, frozenset)):
         memo[id(value)] = value
         return
     if id(value) in seen:
         return
     seen.add(id(value))
-    if type(value) is dict:
+    if isinstance(value, dict):
         for key in value:
             _pin_python_objects(key, memo, seen)
         value = value.values()
     for item in value:
         _pin_python_objects(item, memo, seen)
+
+
+_publish_lock = threading.Lock()
+
+
+class _JourneyGlobals(dict):
+    """Keep exec's globals identity, isolating mutable inputs only on first use."""
+
+    def refresh(self, before, private):
+        self.clear()
+        self.update(before)
+        self.lazy = {key: id(before[key]) for key in before.keys() - private.keys() - _BROWSER_KEYS}
+        self.hidden = set()
+        self.memo = {}
+
+    def __getitem__(self, key):
+        value = super().__getitem__(key)
+        if self.lazy.pop(key, None) == id(value):
+            if _contains_browser_handle(value):
+                self.hidden.add(key)
+                del self[key]
+                raise KeyError(key)
+            if isinstance(value, (dict, list, tuple, set, frozenset)):
+                _pin_python_objects(value, self.memo, set())
+                value = self[key] = copy.deepcopy(value, self.memo)
+        return value
+
+    # dict's C-level helpers bypass __getitem__, exposing the shared originals.
+    get = MutableMapping.get
+    setdefault = MutableMapping.setdefault
+    pop = MutableMapping.pop
+    items = MutableMapping.items
+    values = MutableMapping.values
+
+    def __iter__(self):
+        return super().__iter__()  # Make dict(scope) use the mapping protocol too.
+
+    def popitem(self):
+        if self:
+            self[next(reversed(self))]
+        return super().popitem()
+
+    def copy(self):
+        return dict(self)
+
+
+def _publish_mutation(key, original, value):
+    """Merge append-only lists and disjoint dict edits from concurrent snapshots."""
+    with _publish_lock:
+        current = shared_variables.get(key)
+        if current is not original:
+            if type(current) is list and type(value) is list and value[:len(original)] == original:
+                value = current + value[len(original):]
+            elif type(current) is dict and type(value) is dict:
+                merged = current.copy()
+                for name in original.keys() - value.keys():
+                    merged.pop(name, None)
+                for name, item in value.items():
+                    if name not in original or item != original[name]:
+                        merged[name] = item
+                value = merged
+        shared_variables[key] = value
 
 
 @contextmanager
@@ -1538,29 +1601,15 @@ def python_variables():
         yield shared_variables
         return
 
-    values = _browser_local.__dict__.setdefault("namespace", {})
+    values = _browser_local.__dict__.setdefault("namespace", _JourneyGlobals())
     private = _browser_local.__dict__.setdefault("private", {})
-    values.clear()
-    values.update(Shared_Variable_Export())
-    # An in-place mutation must never become visible to another journey
-    # before we validate the result. Preserve aliases within this namespace.
-    before = {}
-    memo, seen = {}, set()
-    for key, value in list(values.items()):
-        if key in private or key in _BROWSER_KEYS:
-            before[key] = value
-            continue
-        if _contains_browser_handle(value):
-            values.pop(key)
-            continue
-        before[key] = value
-        if type(value) in (list, dict, tuple, set, frozenset):
-            _pin_python_objects(value, memo, seen)
-            values[key] = copy.deepcopy(value, memo)
+    before = Shared_Variable_Export()
+    values.refresh(before, private)
     try:
         yield values
     finally:
-        for key in before.keys() - values.keys():
+        memo, values.memo = values.memo, {}
+        for key in before.keys() - values.keys() - values.hidden:
             if key in private:
                 del private[key]
                 continue
@@ -1568,14 +1617,15 @@ def python_variables():
             if target.get(key) is before[key]:
                 target.pop(key, None)
         published = {}
-        for key, value in values.items():
+        for key, value in dict.items(values):
             if key in before and value is before[key]:
                 continue
             if key not in _BROWSER_KEYS:
                 if not _plain_data(value):
                     private[key] = value
                     continue
-                if key in before and memo.get(id(before[key])) is value:
+                mutation = key in before and memo.get(id(before[key]), before[key]) is value
+                if mutation:
                     try:
                         if value == before[key]:
                             continue
@@ -1583,6 +1633,9 @@ def python_variables():
                         pass  # Self-referential containers cannot compare by value.
                 # A function may retain the original list after this action.
                 value = copy.deepcopy(value, published)
+                if mutation:
+                    _publish_mutation(key, before[key], value)
+                    continue
             private.pop(key, None)
             _variables_for(key)[key] = value
 

@@ -65,6 +65,7 @@ def _tagged_members(generation):
         try:
             if proc.pid <= 1 or not proc.name().lower().startswith(
                 (
+                    "xvfb",
                     "chrome",
                     "chromium",
                     "google chrome",

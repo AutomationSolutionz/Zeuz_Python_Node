@@ -6,6 +6,8 @@ driver. Never search the host by executable name, display number or port.
 """
 
 import os
+import select
+import subprocess
 import threading
 import time
 from contextlib import contextmanager
@@ -188,6 +190,47 @@ def track(process, *, include_children=False, shared=False):
         return root
     except psutil.NoSuchProcess:
         pass
+
+
+class Xvfb:
+    """Use Xvfb's atomic display allocation and own the child before readiness."""
+
+    def __init__(self, width, height, colordepth):
+        self.screen = f"{width}x{height}x{colordepth}"
+        self.proc = self.new_display = None
+
+    def start(self):
+        self.previous = os.environ.get("DISPLAY")
+        with _lock:
+            browser_recovery.arm(_owned)
+        self.proc = subprocess.Popen(
+            ["Xvfb", "-displayfd", "1", "-nolisten", "tcp", "-screen", "0", self.screen],
+            stdout=subprocess.PIPE, env=browser_recovery.browser_env(),
+        )
+        try:
+            track(self.proc, shared=True)
+            with self.proc.stdout as output:
+                if not select.select([output], [], [], 5)[0]:
+                    raise TimeoutError("Xvfb did not start")
+                self.new_display = int(output.readline())
+            os.environ["DISPLAY"] = f":{self.new_display}"
+        except BaseException:
+            self.stop()
+            raise
+
+    def stop(self):
+        if self.new_display is not None and os.environ.get("DISPLAY") == f":{self.new_display}":
+            if self.previous is None:
+                os.environ.pop("DISPLAY", None)
+            else:
+                os.environ["DISPLAY"] = self.previous
+        if self.proc is not None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=2)
 
 
 class ChromeService(Service):

@@ -171,11 +171,17 @@ def test_bridge_quit_failure_can_be_retried_without_switching_to_closed_page(bro
     state = page()
     bridge = state["selenium_bridge"] = Mock()
     bridge.quit.side_effect = [RuntimeError("quit failed"), None]
+    pw._browser_state.current_driver_id = "web"
     pw._browser_state.playwright_details["web"] = state
     assert sessions.teardown(target("web")) == "zeuz_failed"
     state["browser"].close.assert_called_once()
     state["context"].new_cdp_session.assert_not_called()
     assert "common_driver" not in values
+    with pytest.raises(RuntimeError, match="No active"):
+        pw.get_page()
+    with pytest.raises(RuntimeError, match="pending teardown"):
+        pw._launch(target("web"))
+    state["page"].title.assert_not_called()
     assert sessions.teardown(target("web")) == "passed"
     assert bridge.quit.call_count == 2
     assert not pw._browser_state.playwright_details
@@ -271,3 +277,100 @@ def test_in_place_python_aliases_cannot_escape_a_journey(browsers):
     with ThreadPoolExecutor(2) as pool:
         list(pool.map(journey, range(2)))
     assert shared["bucket"] == {"nested": ([],)}
+
+
+def test_parallel_python_shares_results_without_copying_unused_data(browsers):
+    from concurrent.futures import ThreadPoolExecutor
+    from Framework.Utilities import browser_processes as bp
+
+    class Unused(list):
+        def __iter__(self):
+            pytest.fail("unused input traversed")
+
+    _, shared = browsers
+    shared.update(results=["existing"], entries={"existing": True}, unused=Unused(range(25000)))
+    ready = threading.Barrier(15)
+
+    def journey(i):
+        with bp.action_scope(bp.Action(), set()):
+            try:
+                with sa.sr.python_variables() as scope:
+                    scope["results"].append(i)
+                    scope["entries"][i] = True
+                    ready.wait(timeout=10)
+            finally:
+                sa.sr.clear_journey_variables()
+
+    with ThreadPoolExecutor(15) as pool:
+        list(pool.map(journey, range(15)))
+    assert shared["results"][0] == "existing"
+    assert sorted(shared["results"][1:]) == list(range(15))
+    assert shared["entries"] == dict.fromkeys(["existing", *range(15)], True)
+
+
+def test_python_defaultdict_cannot_publish_nested_driver(browsers):
+    from collections import defaultdict
+    from Framework.Utilities import browser_processes as bp
+
+    _, shared = browsers
+    shared["buckets"] = defaultdict(list)
+    with bp.action_scope(bp.Action(), set()):
+        try:
+            driver = object()
+            sa.sr.Set_Shared_Variables("selenium_driver", driver)
+            with sa.sr.python_variables() as scope:
+                exec("buckets['x'].append(selenium_driver)", scope)
+                assert not shared["buckets"]
+            with sa.sr.python_variables() as scope:
+                assert scope["buckets"]["x"] == [driver]
+        finally:
+            sa.sr.clear_journey_variables()
+    assert not shared["buckets"]
+
+
+@pytest.mark.parametrize("action", ["switch browser", "tear down browser", "teardown"])
+def test_lifecycle_routing_defers_unresolved_ids(browsers, action, monkeypatch):
+    lookup = Mock(side_effect=AssertionError("premature ownership lookup"))
+    monkeypatch.setattr(sa.sr, "Get_Shared_Variables", lookup)
+    assert sa._route_playwright_action(action, "selenium action", target("%|id|%")) == "selenium action"
+    lookup.assert_not_called()
+
+
+@pytest.mark.parametrize("expression", [
+    "globals().get('bucket')", "globals().setdefault('bucket', [])",
+    "globals().copy()['bucket']", "dict(globals())['bucket']",
+    "next(v for k, v in globals().items() if k == 'bucket')",
+])
+def test_python_mapping_access_isolates_nested_handles(browsers, expression):
+    from Framework.Utilities import browser_processes as bp
+
+    _, shared = browsers
+    shared["bucket"] = []
+    with bp.action_scope(bp.Action(), set()):
+        try:
+            sa.sr.Set_Shared_Variables("selenium_driver", object())
+            with sa.sr.python_variables() as scope:
+                exec(f"{expression}.append(selenium_driver)", scope)
+                assert not shared["bucket"]
+        finally:
+            sa.sr.clear_journey_variables()
+    assert not shared["bucket"]
+
+
+def test_disconnected_playwright_cannot_overwrite_failed_cleanup(browsers):
+    from playwright.sync_api import Error
+
+    _, shared = browsers
+    state = page()
+    state["page"].title.side_effect = Error("disconnected")
+    state["browser"].is_connected.return_value = False
+    state["browser"].close.side_effect = [Error("failed close"), None]
+    pw._browser_state.playwright_details["web"] = state
+    pw._browser_state.current_driver_id = "web"
+    shared["playwright_page"] = state["page"]
+    with pytest.raises(RuntimeError, match="Failed to close previous"):
+        pw._launch(target("web"))
+    assert "playwright_page" not in shared
+    assert pw._browser_state.playwright_details["web"] is state
+    assert sessions.teardown(target("web")) == "passed"
+    assert state["browser"].close.call_count == 2

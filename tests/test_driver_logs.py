@@ -329,10 +329,18 @@ def test_native_failed_replacement_quit_releases_archives(native):
 
     driver.quit = fail
     replacement = Driver()
-    node._register_driver("first", driver=replacement, log_capabilities={})
+    from unittest.mock import Mock
+    replacement.quit = Mock()
+    with pytest.raises(RuntimeError, match="previous driver"):
+        node._register_driver("first", driver=replacement, log_capabilities={})
     assert stream.closed
-    assert node.get_driver() is replacement
-    assert replacement.get_log("browser") == []
+    replacement.quit.assert_called_once()
+    assert node.pending_quits()["first"]["driver"] is driver
+    assert "first" not in node.selenium_details
+    driver.quit = Mock()
+    assert node._close_sessions("first") == "passed"
+    driver.quit.assert_called_once()
+    assert not node.pending_quits()
 
 
 def test_close_does_not_wait_for_a_stuck_driver_read():
@@ -627,3 +635,52 @@ def test_late_console_batch_does_not_cross_report_boundary(monkeypatch, finish_b
     finally:
         release.set()
         logs.close(driver)
+
+
+def test_teardown_does_not_wait_for_stalled_archive(monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    driver = Driver()
+    logs = driver_logs.DriverLogs(driver, {})
+    driver.emit("browser", "before")
+    logs.drain("browser")
+    stream = logs._files["browser"]
+    write = driver_logs.gzip.GzipFile.write
+
+    def pause(*args):
+        entered.set()
+        release.wait(5)
+        return write(*args)
+
+    monkeypatch.setattr(driver_logs.gzip.GzipFile, "write", pause)
+    driver.emit("browser", "late")
+    reader = threading.Thread(target=logs.drain, args=("browser",))
+    reader.start()
+    try:
+        assert entered.wait(2)
+        closer = threading.Thread(target=logs.close, args=(driver,))
+        closer.start()
+        closer.join(1)
+        assert not closer.is_alive()
+    finally:
+        release.set()
+        reader.join(3)
+    assert stream.closed and not logs._files
+
+
+@pytest.mark.parametrize("change_case", [True, False])
+def test_queued_poll_cannot_take_later_console_rows(monkeypatch, change_case):
+    driver = Driver()
+    logs = driver_logs.DriverLogs(driver, {})
+    monkeypatch.setattr(driver_logs.browser_processes, "log_timeout", lambda: 0.05)
+    early, late = [], []
+    with logs._read_lock:
+        logs.flush(early.extend, lambda *_: None, force=True)
+        if change_case:
+            driver_logs.begin_case()
+        driver.emit("browser", "new")
+    logs._poll.join(2)
+    assert not driver.reads
+    logs.flush(late.extend, lambda *_: None, force=True)
+    assert not early and [row["message"] for row in late] == ["new"]
+    assert driver.get_log("browser") == late
+    logs.close(driver)
