@@ -645,7 +645,8 @@ def chrome(node, monkeypatch, tmp_path):
         try:
             main.cleanup_driver_instances()
             if os.name == "posix":
-                assert recovery.guard_pid() and not recovery._manifest.exists()
+                assert recovery.guard_pid() is None
+                assert not recovery._manifest.exists()
         finally:
             if recovery._guard:
                 recovery._guard.stdin.close()
@@ -751,7 +752,11 @@ def test_real_retained_login_and_targeted_timeout(deployment, chrome, monkeypatc
     for action in (first, check, hang, survivor):
         action._zeuz_thread_affine = True
 
+    watcher = None
+
     def case(*args):
+        if os.name == "posix" and saved:
+            assert processes.browser_recovery.guard_pid() == watcher
         run = actions._run_action_with_timeout
         if not saved:
             events.append(run(first, []))
@@ -773,7 +778,11 @@ def test_real_retained_login_and_targeted_timeout(deployment, chrome, monkeypatc
     assert deliver("TEST-1", selection=None) == "pass"
     assert events == ["passed", "In-Progress", "upload"]
     assert owned and processes._live(owned)
+    watcher = processes.browser_recovery.guard_pid()
+    if os.name == "posix":
+        assert watcher is not None
     assert deliver("TEST-2") == "pass"
+    assert processes.browser_recovery.guard_pid() is None
     assert events[3:] == [
         "zeuz_failed",
         ["a", "b"],
@@ -838,7 +847,11 @@ def test_real_selenium_logs_across_retained_cases(
     saved = []
     owned = set()
 
+    watcher = None
+
     def case(*args):
+        if os.name == "posix" and saved:
+            assert processes.browser_recovery.guard_pid() == watcher
         assert main._auto_teardown_mode() == "off"
         main.shared.shared_variables["zeuz_collect_browser_log"] = False
         if not saved:
@@ -893,7 +906,11 @@ def test_real_selenium_logs_across_retained_cases(
         try:
             assert deliver("TEST-1", selection=None) == "pass"
             assert owned and processes._live(owned)
+            watcher = processes.browser_recovery.guard_pid()
+            if os.name == "posix":
+                assert watcher is not None
             assert deliver("TEST-2") == "pass"
+            assert processes.browser_recovery.guard_pid() is None
         finally:
             server.shutdown()
             thread.join()

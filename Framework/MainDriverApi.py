@@ -843,7 +843,10 @@ def cleanup_driver_instances(*, include_appium=True):
 
     try:
         if not browser_processes.stop_remaining():
-            failures.append("browser processes still alive")
+            if node_health.stuck_threads():
+                failures.append("Timed-out workers still active")
+            else:
+                failures.append("browser process or watcher shutdown unverified")
     except Exception as error:
         failures.append(f"process verification: {error}")
 

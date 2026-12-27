@@ -128,7 +128,43 @@ def _resolve(identity, *, owner=False):
         return None
 
 
-def _members(record, *, expand=True):
+def _observe_tree(record, parent_pid, roots):
+    """Share one Linux /proc scan across registered children of the live Node.
+
+    Return None to fall back to independent walks for detached roots. The
+    Node's other children (including the observer itself) are never seeds.
+    """
+    owner = _resolve(record["owner"], owner=True)
+    if not owner or owner.pid != parent_pid:
+        return None
+    by_parent = {}
+    for child in owner.children(recursive=True):
+        try:
+            by_parent.setdefault(child.ppid(), []).append(child)
+        except psutil.NoSuchProcess:
+            continue
+    # psutil equality includes creation time. A matching PID alone is unsafe.
+    if not roots.issubset(by_parent.get(owner.pid, ())):
+        return None
+    pending = list(roots)
+    descendants = set()
+    while pending:
+        parent = pending.pop()
+        children = by_parent.pop(parent.pid, ())
+        if not children or not parent.is_running():
+            continue
+        for child in children:
+            try:
+                if child.create_time() >= parent.create_time():
+                    pending.append(child)
+                    if child.uids().real == os.getuid():
+                        descendants.add(child)
+            except psutil.NoSuchProcess:
+                continue
+    return descendants
+
+
+def _members(record, *, expand=True, observer_parent=None):
     # Descendants may have been reparented, including after a driver crash.
     members = set()
     for identity in record["members"]:
@@ -138,10 +174,23 @@ def _members(record, *, expand=True):
     if not expand:
         return members
     pids = {p.pid for p in members}
-    for proc in list(members):
+    roots = set()
+    for proc in members:
         try:
-            if proc.ppid() in pids:
-                continue
+            if proc.ppid() not in pids:
+                roots.add(proc)
+        except psutil.NoSuchProcess:
+            pass
+    if observer_parent and len(roots) > 1 and sys.platform.startswith("linux"):
+        try:
+            descendants = _observe_tree(record, observer_parent, roots)
+            if descendants is not None:
+                return members | descendants
+        except (psutil.Error, OSError):
+            # An unrelated child can be inaccessible even on a healthy Node.
+            pass
+    for proc in roots:
+        try:
             members.update(
                 p for p in proc.children(recursive=True) if p.uids().real == os.getuid()
             )
@@ -331,7 +380,9 @@ def _publish(processes):
     tmp = _manifest.with_suffix(".tmp")
     tmp.write_text(json.dumps(record))
     tmp.replace(_manifest)
-    if _guard is None or _guard.poll() is not None:
+    # A previous retirement may have timed out after closing its pipe. Such
+    # a watcher cannot protect a new session even if its PID is still live.
+    if _guard is None or _guard.poll() is not None or _guard.stdin.closed:
         _guard = subprocess.Popen(
             [
                 sys.executable,
@@ -348,7 +399,43 @@ def _publish(processes):
 
 
 def guard_pid():
-    return _guard.pid if _guard is not None and _guard.poll() is None else None
+    guard = _guard
+    return guard.pid if guard is not None and guard.poll() is None else None
+
+
+def retire_idle_guard():
+    """Called with launch and ownership locks held after verified cleanup."""
+    global _guard
+    guard = _guard
+    if guard is None:
+        return True
+    if _manifest.exists():
+        # Empty ownership was not successfully published. Keep protection.
+        return False
+    try:
+        # Wake select even if a fork inherited another copy of the write end.
+        # With no manifest the observer exits without attempting recovery.
+        if not guard.stdin.closed:
+            try:
+                os.write(guard.stdin.fileno(), b"q")
+            except BrokenPipeError:
+                pass
+            finally:
+                guard.stdin.close()
+        try:
+            guard.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            # Only our own idle Popen child, never a browser or another Node.
+            guard.kill()
+            guard.wait(timeout=0.5)
+        # A sample may have finished writing after the empty publication.
+        _manifest.with_suffix(".observed").unlink(missing_ok=True)
+        _manifest.with_suffix(".observing").unlink(missing_ok=True)
+        _guard = None
+        return True
+    except (OSError, subprocess.TimeoutExpired):
+        _LOG.exception("Could not retire idle browser watcher")
+        return False
 
 
 def _watch(path, parent_pid):
@@ -359,7 +446,8 @@ def _watch(path, parent_pid):
     while True:
         try:
             record = json.loads(path.read_text())
-            members = _members(record) | live(observed)
+            members = _members(record, observer_parent=parent_pid)
+            members.update(live(observed - members))
             if members != observed:
                 _save_observed(path, members)
                 observed = members

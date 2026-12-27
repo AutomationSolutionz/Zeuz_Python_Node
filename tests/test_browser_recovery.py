@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -27,11 +28,162 @@ def wait_for(condition, timeout=15):
 
 @pytest.fixture
 def registry(tmp_path, monkeypatch):
+    monkeypatch.setattr(recovery, "_guard", None)
     monkeypatch.setattr(recovery, "_manifest", None)
     monkeypatch.setattr(recovery, "_DUMPS", tmp_path / "dumps")
     directory = tmp_path / "owners"
     recovery.start(directory)
     return directory
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux /proc scan")
+def test_observer_shares_one_scan_and_excludes_unregistered_siblings(monkeypatch):
+    script = """
+import subprocess, sys
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+print(child.pid, flush=True)
+sys.stdin.readline()
+child.terminate()
+child.wait(timeout=3)
+"""
+    workers = []
+    scans = []
+    children = psutil.Process.children
+
+    def count(proc, recursive=False):
+        scans.append(proc.pid)
+        return children(proc, recursive=recursive)
+
+    monkeypatch.setattr(psutil.Process, "children", count)
+    try:
+        for _ in range(3):
+            workers.append(
+                subprocess.Popen(
+                    [sys.executable, "-c", script],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                )
+            )
+        roots = [psutil.Process(w.pid) for w in workers]
+        nested = [psutil.Process(int(w.stdout.readline())) for w in workers]
+        record = dict(
+            owner=recovery._identity(psutil.Process()),
+            members=[recovery._identity(p) for p in roots[:2]],
+        )
+        # A stale identity must not authorize the third tree.
+        record["members"].append([roots[2].pid, roots[2].create_time() - 1])
+        expected = set(roots[:2] + nested[:2])
+        assert recovery._members(record, observer_parent=os.getpid()) == expected
+        assert scans == [os.getpid()]
+        # A missing root in the shared walk requires per-root discovery.
+        scans.clear()
+        monkeypatch.setattr(
+            psutil.Process,
+            "children",
+            lambda p, recursive: [] if p.pid == os.getpid() else count(p, recursive),
+        )
+        assert recovery._members(record, observer_parent=os.getpid()) == expected
+        assert set(scans) == {p.pid for p in roots[:2]}
+    finally:
+        for worker in workers:
+            worker.communicate(input=b"quit\n", timeout=5)
+
+
+@pytest.mark.parametrize("frozen", [False, True])
+def test_retire_idle_watcher_and_rearm_next_run(registry, monkeypatch, frozen):
+    monkeypatch.setattr(processes, "_owned", set())
+    monkeypatch.setattr(processes, "_roots", set())
+    previous = None
+    for cycle in range(2):
+        child = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(30)"])
+        try:
+            root = processes.track(child)
+            guard = recovery._guard
+            assert guard.pid == recovery.guard_pid()
+            assert not recovery.retire_idle_guard()  # manifest is still active
+            assert root in processes.snapshot()
+            assert guard is not previous
+            previous = guard
+            child.terminate()
+            child.wait(timeout=3)
+            # Simulate a fork retaining the writer. Closing stdin alone would
+            # keep select blocked. A frozen helper also needs the bounded kill.
+            writer = os.dup(guard.stdin.fileno())
+            try:
+                if frozen and not cycle:
+                    os.kill(guard.pid, signal.SIGSTOP)
+                assert processes.stop_remaining()
+                assert guard.returncode == (
+                    -signal.SIGKILL if frozen and not cycle else 0
+                )
+                assert recovery.guard_pid() is None
+                assert not list(registry.glob("owner-*"))
+            finally:
+                os.close(writer)
+        finally:
+            child.kill()
+            child.wait()
+            if recovery._guard:
+                recovery._guard.kill()
+                recovery._guard.wait(timeout=3)
+
+
+def test_retirement_waits_for_verified_empty_ownership(monkeypatch):
+    monkeypatch.setattr(processes, "_owned", set())
+    monkeypatch.setattr(processes, "_roots", set())
+    monkeypatch.setattr(recovery, "_manifest", None)
+    retired = []
+    monkeypatch.setattr(
+        recovery, "retire_idle_guard", lambda: retired.append(1) or True
+    )
+    with processes.launch():
+        assert not processes.stop_remaining()
+    # Registration or a survivor during the teardown must also prevent retirement.
+    current = psutil.Process()
+    monkeypatch.setattr(recovery, "stop", lambda *a, **kw: {current})
+    assert not processes.stop_remaining()
+    assert not retired
+    monkeypatch.setattr(recovery, "stop", lambda *a, **kw: set())
+    assert processes.stop_remaining()
+    assert retired == [1]
+
+
+def test_concurrent_launch_waits_for_idle_retirement(monkeypatch):
+    monkeypatch.setattr(processes, "_owned", set())
+    monkeypatch.setattr(processes, "_roots", set())
+    monkeypatch.setattr(recovery, "_manifest", None)
+    retiring = threading.Event()
+    release = threading.Event()
+    attempting = threading.Event()
+    launched = threading.Event()
+    verified = []
+
+    def retire():
+        retiring.set()
+        return release.wait(5)
+
+    def launch():
+        attempting.set()
+        with processes.launch():
+            launched.set()
+
+    monkeypatch.setattr(recovery, "retire_idle_guard", retire)
+    cleanup = threading.Thread(
+        target=lambda: verified.append(processes.stop_remaining())
+    )
+    worker = threading.Thread(target=launch)
+    cleanup.start()
+    try:
+        assert retiring.wait(3)
+        worker.start()
+        assert attempting.wait(3)
+        assert not launched.wait(0.1)
+    finally:
+        release.set()
+        cleanup.join(3)
+        if worker.ident is not None:
+            worker.join(3)
+    assert verified == [True] and launched.is_set()
 
 
 def test_startup_only_recovers_dead_owners_and_exact_process_identities(registry):
@@ -131,6 +283,13 @@ folder, backend, binary, driver_bin = sys.argv[1:]
 folder = Path(folder)
 recovery._DUMPS = folder
 recovery.start(folder.parent / "owners")
+# Exercise crash protection on a second run in the same interpreter.
+prior = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(30)"])
+processes.track(prior)
+prior.terminate()
+prior.wait(timeout=3)
+assert processes.stop_remaining()
+assert recovery.guard_pid() is None
 if sys.platform.startswith("linux") and shutil.which("Xvfb"):
     display = subprocess.Popen(["Xvfb", "-displayfd", "1", "-nolisten", "tcp"], stdout=subprocess.PIPE)
     processes.track(display, shared=True)
@@ -203,6 +362,7 @@ if "display" in globals():
     display.terminate()
     display.wait(timeout=3)
 assert processes.stop_remaining()
+assert recovery.guard_pid() is None
 """
 
 

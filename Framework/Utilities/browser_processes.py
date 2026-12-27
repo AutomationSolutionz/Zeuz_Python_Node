@@ -265,8 +265,12 @@ def stop_remaining():
     """Run boundary only. Individual action timeouts must never sweep the node."""
     observed = browser_recovery.remaining_members()
     _stop(snapshot() | observed, scan=False)
-    with _lock:
-        return not _owned
+    # A new launch can start during teardown. Serialize the final empty check
+    # and retirement with launch reservations and late process registration.
+    with _launches, _lock:
+        if _in_flight or _owned:
+            return False
+        return browser_recovery.retire_idle_guard()
 
 
 def stop_journey(journey):
