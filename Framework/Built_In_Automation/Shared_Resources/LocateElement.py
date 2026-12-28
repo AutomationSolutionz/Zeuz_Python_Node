@@ -1499,6 +1499,19 @@ def _playwright_is_visible(locator):
     return locator.is_visible() or locator.locator(":visible").count() > 0
 
 
+def _playwright_wait_probe(root, rows):
+    """A missing target class rules out a generated XPath during wait disable."""
+    if not any(key == "wait disable" and mid == "action" for key, mid, _ in rows):
+        return None
+    for key, mid, value in rows:
+        if (mid == "element parameter" and key in ("class", "*class")
+                and re.fullmatch(r"[\w-]+", value)):
+            # Like XPath, stay in the light DOM. A hit still needs the original
+            # locator for parent constraints, visibility and index selection.
+            return root.locator(f'css:light=[class*="{value}"]')
+    return None
+
+
 @vtimed_func("LocateElement._playwright_get_element")
 def _playwright_get_element(step_data_set, root, return_all_elements=False, element_wait=None):
     """Execute the existing ZeuZ locator grammar with Playwright locators."""
@@ -1579,12 +1592,22 @@ def _playwright_get_element(step_data_set, root, return_all_elements=False, elem
         else:
             locator = root.locator(("xpath=" if query_type == "xpath" else "") + query)
 
+        probe = None
+        if query_type == "xpath" and raw_xpath is None and not shadow_rows and not _is_playwright_locator(root):
+            probe = _playwright_wait_probe(root, normal_rows)
+        index = None if return_all_elements else (_locate_index_number(normal_rows) or 0)
         timeout = float(element_wait if element_wait is not None else sr.Get_Shared_Variables("element_wait"))
         deadline = time.monotonic() + timeout
-        candidates = []
         while True:
             candidates = []
-            for position in range(locator.count()):
+            absent = False
+            if probe is not None:
+                try:
+                    absent = probe.count() == 0
+                except Exception:
+                    # A failed probe must never signal that an element disappeared.
+                    probe = None
+            for position in range(0 if absent else locator.count()):
                 candidate = locator.nth(position)
                 if not allow_hidden and not _playwright_is_visible(candidate):
                     continue
@@ -1602,6 +1625,9 @@ def _playwright_get_element(step_data_set, root, return_all_elements=False, elem
                     if mode == "**text" and wanted_text.lower() not in actual_text.lower():
                         continue
                 candidates.append(candidate)
+                # Negative indexes and list results require the complete set.
+                if index is not None and len(candidates) == index + 1:
+                    break
             if candidates or time.monotonic() >= deadline:
                 break
             time.sleep(min(0.05, max(0, deadline - time.monotonic())))
@@ -1609,8 +1635,6 @@ def _playwright_get_element(step_data_set, root, return_all_elements=False, elem
         if return_all_elements:
             result = candidates
         else:
-            index = _locate_index_number(normal_rows)
-            index = 0 if index is None else index
             if len(candidates) == 1 and index not in (-1, 0):
                 CommonUtil.ExecLog(
                     MODULE_NAME,
