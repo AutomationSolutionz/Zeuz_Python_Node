@@ -157,8 +157,7 @@ The node closes Selenium sessions and Playwright's Selenium bridges, contexts,
 browsers and runtime. It checks its own browser, driver and Xvfb process trees
 and terminates survivors. A browser attached through an external CDP endpoint
 stays under its original owner's control. If cleanup fails, the node logs
-`Browser cleanup failed` and withholds the normal completion report. The
-existing watchdog can report the interrupted test as blocked.
+`Browser cleanup failed` and withholds the normal completion report.
 
 To diagnose memory pressure, set `zeuz_browser_memory=true` for a diagnostic
 run. Look for `BROWSER_MEMORY` JSON records in the node log. Sampling is off
