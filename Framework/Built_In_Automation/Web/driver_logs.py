@@ -13,13 +13,13 @@ from Framework.Utilities import browser_processes
 
 # One deployment per interpreter. A repeated case ID can still have a new
 # report directory, so use an identity for each invocation.
-_report = object()
+_report = time.time_ns() // 1_000_000
 
 
 def begin_case():
     """Detach outstanding diagnostics from the previous case's report."""
     global _report
-    _report = object()
+    _report = time.time_ns() // 1_000_000
 
 
 def performance_enabled(capabilities):
@@ -58,7 +58,7 @@ class DriverLogs:
         if self._poll is not None and self._poll.is_alive():
             return
         origin = _report
-        self._report_console()
+        self._report_console(origin, write_console)
         now = time.monotonic()
         if not force and now < self._next_read:
             return
@@ -81,17 +81,24 @@ class DriverLogs:
             warn("WebDriver log read exceeded its diagnostic timeout", 2)
         for message in errors:
             warn(message, 2)
-        self._report_console()
+        self._report_console(origin, write_console)
 
-    def _report_console(self):
-        while self._console:
+    def _report_console(self, case, write_console):
+        while self._console and case is _report:
             try:
-                origin, writer, batch = self._console.popleft()
+                origin, finished, writer, batch = self._console.popleft()
             except IndexError:  # Concurrent close.
                 return
-            # Never write into another case's report. The independent raw
-            # archive still contains every row, even after the report closes.
-            if origin is _report:
+            # A destructive read can span two cases. Only WebDriver rows
+            # timestamped in the new case (epoch ms) belong to its writer.
+            if origin is not case:
+                if finished is not case:
+                    continue
+                writer = write_console
+                batch = [row for row in batch
+                         if isinstance(row.get("timestamp"), (int, float))
+                         and row["timestamp"] >= case]
+            if writer is not None and batch:
                 writer(batch)
 
     def _collect(self, origin, writer, errors, expired):
@@ -101,27 +108,34 @@ class DriverLogs:
             if kind == "performance" and not self.performance:
                 continue
             try:
-                rows = self.drain(kind, origin, expired)
-                if writer is not None and kind == "browser" and rows:
-                    with self._lock:
-                        if not self._closed and origin is _report:
-                            self._console.append((origin, writer, rows))
+                self.drain(kind, origin, expired, writer)
             except Exception as error:
                 errors.append(f"Unable to collect WebDriver {kind} logs: {type(error).__name__}")
 
-    def drain(self, kind, origin=None, expired=None):
+    def drain(self, kind, origin=None, expired=None, writer=None):
         with self._read_lock:
-            # A failed disk write must not lose the batch we already removed
-            # from WebDriver. Leave subsequent events there until a raw read.
+            # Retry a failed archive before removing another batch from the
+            # driver. A transient disk error must not disable future drains.
             with self._lock:
-                if self._closed or kind in self._pending:
+                if self._closed:
                     return []
+                pending = self._pending.get(kind)
+            if pending:
+                self._archive(kind, pending)
+                with self._lock:
+                    self._pending.pop(kind, None)
+                    if self._closed:
+                        return []
             # A raw read can outlast both the poll budget and the original case.
             if expired is not None and (expired.is_set() or origin is not _report):
                 return []
             rows = self._read(kind)
             if not rows:
                 return []
+            if kind == "browser" and origin is not None:
+                with self._lock:
+                    if not self._closed:
+                        self._console.append((origin, _report, writer, rows))
             return self._archive(kind, rows)
 
     def _archive(self, kind, rows):

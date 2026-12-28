@@ -48,7 +48,7 @@ HEARTBEAT_SECONDS = 60
 # suspended. That is not the test case being stuck.
 SUSPEND_GAP_SECONDS = 60
 # If the interpreter itself is frozen (not even this thread gets to run) for
-# this long, the process dumps its stacks and exits. Linux only.
+# this long, dump its stacks for diagnostics. Linux only.
 INTERPRETER_FROZEN_SECONDS = 15 * 60
 
 KEEP_DUMPS = 20
@@ -404,7 +404,7 @@ def _prune_dumps():
 
 
 def _arm_backstop():
-    """If this thread stops running too, dump the stacks and exit the process.
+    """Dump stacks if this thread stops running too. Keep the owner alive.
 
     A thread can freeze the whole interpreter by blocking inside native code
     without releasing the GIL. Nothing written in Python can react to that, so
@@ -420,7 +420,7 @@ def _arm_backstop():
                 DUMP_DIR / "interpreter_frozen.txt", "a", encoding="utf-8"
             )
         faulthandler.dump_traceback_later(
-            INTERPRETER_FROZEN_SECONDS, exit=True, file=_backstop_file
+            INTERPRETER_FROZEN_SECONDS, exit=False, file=_backstop_file
         )
     except Exception:
         pass
@@ -459,7 +459,10 @@ def check(tick_gap=0.0):
     if _long_running_mode():
         progress()
 
-    _arm_backstop()
+    if quiet_limit() is None:
+        _cancel_backstop()
+    else:
+        _arm_backstop()
 
     now = _now()
     if _on_record(current) and now - current["heartbeat_at"] >= HEARTBEAT_SECONDS:

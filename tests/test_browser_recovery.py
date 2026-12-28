@@ -359,8 +359,11 @@ if (folder / "freeze").exists():
     node_watchdog.DUMP_DIR = folder
     node_watchdog.INTERPRETER_FROZEN_SECONDS = 1
     node_watchdog._arm_backstop()
-    time.sleep(20)
-    raise AssertionError("native watchdog failed to exit")
+    time.sleep(1.5)
+    assert page.title() == "retained"
+    assert driver.execute_script("return window.retained") == 741
+    (folder / "still_running").touch()
+    time.sleep(30)  # Parent will kill us to exercise actual crash recovery.
 driver.quit()
 if backend == "playwright":
     browser.close()
@@ -439,7 +442,10 @@ def test_real_crash_spares_parallel_retained_browser(
         elif mode == "freeze":
             (tmp_path / victim / "freeze").touch()
             (tmp_path / victim / "go").touch()
-            assert dead.wait(timeout=10) == 1
+            wait_for(lambda: (tmp_path / victim / "still_running").exists() or dead.poll() is not None)
+            assert dead.poll() is None
+            dead.kill()
+            assert dead.wait(timeout=10) == -signal.SIGKILL
             assert (
                 "Timeout (0:00:01)"
                 in (tmp_path / victim / "interpreter_frozen.txt").read_text()

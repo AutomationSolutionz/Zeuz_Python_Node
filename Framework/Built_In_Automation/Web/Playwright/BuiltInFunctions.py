@@ -649,7 +649,11 @@ def _launch(data_set):
         _set_active(driver_id)
         return state
     except BaseException:
-        _teardown(driver_id)
+        try:
+            _close_sessions(driver_id)
+            browser_sessions.restore_active()
+        except Exception as error:
+            _log(f"Failed to clean up partial Playwright launch: {error}", 2)
         raise
 
 

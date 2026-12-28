@@ -292,8 +292,8 @@ test case is running (every `CommonUtil.ExecLog` call is one).
 - `ZEUZ_NODE_WATCHDOG_SECONDS` changes the 20 minutes; `0` turns the watchdog off.
 - On Linux, if the interpreter itself is frozen for 15 minutes (not even the
   watchdog thread runs), the process dumps its stacks to
-  `AutomationLog/watchdog/interpreter_frozen.txt` and exits, so whatever
-  supervises the node can start it again.
+  `AutomationLog/watchdog/interpreter_frozen.txt`. The native timer is diagnostic
+  only. A permanently frozen process requires external intervention.
 
 ## Inspector Extension in Debug Runs
 

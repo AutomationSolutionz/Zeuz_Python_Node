@@ -164,15 +164,18 @@ existing watchdog can report the interrupted test as blocked.
 
 The Node CLI starts one separate Python watcher when it registers its first
 local browser process, including a driver, Playwright transport or Xvfb.
-The watcher stays idle between runs. The Node stores PID and creation time
+The watcher exits after verified cleanup and starts again for the next launch. The Node stores PID and creation time
 for the owner and tracked processes in a private directory under
 `~/.zeuz/browser-recovery/`. Keep this directory writable by the Node user.
 Each installation has its own scope and each running Node has its own file.
 
 A normal watchdog restart blocks new launches and allows up to 15 seconds
 for in-flight launches to register and cleanup to finish. If verification fails, the Node exits with status 1.
-Use a service supervisor to relaunch it in that case. The Linux native
-freeze timer also exits immediately after dumping stacks. On owner death
+Use a service supervisor to relaunch it in that case. If the Python watchdog
+cannot refresh its timer for 15 minutes on Linux, the native timer only writes
+stacks to `AutomationLog/watchdog/interpreter_frozen.txt`. A permanently frozen
+interpreter requires external intervention. Setting `ZEUZ_NODE_WATCHDOG_SECONDS=0`
+disables both timers. On owner death
 the separate watcher checks ownership, allows a short grace period, sends
 SIGTERM, and escalates to SIGKILL for surviving processes. The next startup
 retries abandoned records, including when the watcher died with the Node.

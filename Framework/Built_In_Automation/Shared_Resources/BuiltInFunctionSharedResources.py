@@ -9,8 +9,9 @@ import inspect, sys, time, collections
 import string
 import random
 import threading
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping, MutableSequence
 from contextlib import contextmanager
+from itertools import islice
 import re
 from Framework.Utilities import CommonUtil, browser_processes
 from Framework.Utilities.CommonUtil import passed_tag_list, failed_tag_list
@@ -37,19 +38,20 @@ _BROWSER_KEYS = frozenset({
     "zeuz_active_browser_backend", "screen_capture",
 })
 _browser_local = threading.local()
+_CONTAINERS = (Mapping, MutableSequence, tuple, set, frozenset, collections.deque)
 
 
 def _contains_browser_handle(value, seen=None):
     """Recognize native and Playwright objects without importing optional backends."""
     if isinstance(value, (str, bytes, int, float, bool, type(None))):
         return False
-    if isinstance(value, (list, tuple, set, frozenset, dict)):
+    if isinstance(value, _CONTAINERS):
         if seen is None:
             seen = set()
         if id(value) in seen:
             return False
         seen.add(id(value))
-        if isinstance(value, dict):
+        if isinstance(value, Mapping):
             return any(_contains_browser_handle(k, seen) or _contains_browser_handle(v, seen)
                        for k, v in value.items())
         return any(_contains_browser_handle(item, seen) for item in value)
@@ -67,11 +69,33 @@ def _write_store(key, value, *, mutate=False):
     return store
 
 
+def _isolated_input(key, value, memo):
+    if _contains_browser_handle(value):
+        raise KeyError(key)
+    if isinstance(value, _CONTAINERS):
+        _pin_python_objects(value, memo, set())
+        return copy.deepcopy(value, memo)
+    return value
+
+
+def _read_variable(key):
+    store = _variables_for(key)
+    value = store[key]
+    if store is shared_variables and browser_processes.parallel():
+        # Getters outside a Python action also need an isolated view.
+        return _isolated_input(key, value, {})
+    return value
+
+
 def _variables_for(key):
     if browser_processes.parallel():
+        if key not in _BROWSER_KEYS and hasattr(_browser_local, "active"):
+            return _browser_local.active
         if key in getattr(_browser_local, "private", {}):
             return _browser_local.private
         if key not in _BROWSER_KEYS:
+            if browser_processes.action_cancelled():
+                return _browser_local.__dict__.setdefault("private", {})
             return shared_variables
         if not hasattr(_browser_local, "values"):
             _browser_local.values = {}
@@ -368,8 +392,10 @@ def Get_Shared_Variables(key, log=True):
             return "zeuz_failed"
         if key in attachment_variables:
             return attachment_variables[key]
-        elif key in _variables_for(key):
-            return _variables_for(key)[key]
+        try:
+            return _read_variable(key)
+        except KeyError:
+            pass
         if log:
             CommonUtil.ExecLog(sModuleInfo, "No Such variable named '%s' found in shared variables" % key, 3)
         return "zeuz_failed"
@@ -384,24 +410,19 @@ def Get_List_from_Shared_Variables(list_name):
         if list_name == "" or list_name == None:  # if input is invalid
             return "zeuz_failed"
         else:
-            store = _variables_for(list_name)
-            if list_name in store:
-                value = store[list_name]
-
-                # Try to get a pretty print.
-                # CommonUtil.prettify(list_name, value)
-
-                CommonUtil.ExecLog(
-                    sModuleInfo, "Accessed variable:\n%s = %s" % (list_name, value), 0
-                )
-                return value
-            else:
+            try:
+                value = _read_variable(list_name)
+            except KeyError:
                 CommonUtil.ExecLog(
                     sModuleInfo,
                     "List named %s does not exist on shared variables" % list_name,
                     3,
                 )
                 return "zeuz_failed"
+            CommonUtil.ExecLog(
+                sModuleInfo, "Accessed variable:\n%s = %s" % (list_name, value), 0
+            )
+            return value
     except:
         CommonUtil.Exception_Handler(sys.exc_info())
 
@@ -417,7 +438,10 @@ def Remove_From_Shared_Variables(key, attachment_var=False):
         elif attachment_var:
             return attachment_variables.pop(key, "zeuz_failed")
         else:  # Valid input
-            return _variables_for(key).pop(key, "zeuz_failed")
+            store = _variables_for(key)
+            if store is shared_variables and browser_processes.parallel() and _contains_browser_handle(store.get(key)):
+                return "zeuz_failed"
+            return store.pop(key, "zeuz_failed")
     except:
         CommonUtil.Exception_Handler(sys.exc_info())
 
@@ -747,7 +771,9 @@ def parse_variable(name):
         else:
             from .secrets import secret
             
-            eval_context = dict(Shared_Variable_Export())
+            eval_context = Shared_Variable_Export()
+            if eval_context is shared_variables:
+                eval_context = eval_context.copy()
             eval_context['secret'] = secret
             
             val = eval(name, eval_context)
@@ -1494,16 +1520,16 @@ def _plain_data(value, seen=None):
     """Share ordinary results, never functions, browser aliases or their containers."""
     if type(value) in (str, bytes, int, float, bool, type(None)):
         return True
-    if type(value) not in (list, tuple, dict, set, frozenset):
+    if type(value) not in (list, tuple, dict, collections.OrderedDict, collections.deque, set, frozenset):
         return False
     if seen is None:
         seen = set()
     if id(value) in seen:
         return True
     seen.add(id(value))
-    if type(value) is dict and not all(_plain_data(k, seen) for k in value):
+    if isinstance(value, dict) and not all(_plain_data(k, seen) for k in value):
         return False
-    items = value.values() if type(value) is dict else value
+    items = value.values() if isinstance(value, dict) else value
     return all(_plain_data(item, seen) for item in items)
 
 
@@ -1518,13 +1544,13 @@ def _pin_python_objects(value, memo, seen):
     """Copy container structure without cloning live clients, modules or functions."""
     if type(value) in (str, bytes, int, float, bool, type(None)):
         return
-    if not isinstance(value, (dict, list, tuple, set, frozenset)):
+    if not isinstance(value, _CONTAINERS):
         memo[id(value)] = value
         return
     if id(value) in seen:
         return
     seen.add(id(value))
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         for key in value:
             _pin_python_objects(key, memo, seen)
         value = value.values()
@@ -1548,21 +1574,33 @@ class _JourneyGlobals(dict):
     def __getitem__(self, key):
         value = super().__getitem__(key)
         if self.lazy.pop(key, None) == id(value):
-            if _contains_browser_handle(value):
+            try:
+                value = self[key] = _isolated_input(key, value, self.memo)
+            except KeyError:
                 self.hidden.add(key)
                 del self[key]
-                raise KeyError(key)
-            if isinstance(value, (dict, list, tuple, set, frozenset)):
-                _pin_python_objects(value, self.memo, set())
-                value = self[key] = copy.deepcopy(value, self.memo)
+                raise
         return value
 
     # dict's C-level helpers bypass __getitem__, exposing the shared originals.
     get = MutableMapping.get
     setdefault = MutableMapping.setdefault
     pop = MutableMapping.pop
-    items = MutableMapping.items
-    values = MutableMapping.values
+
+    def keys(self):
+        # dict(scope) requests every value. Remove foreign aliases before
+        # iterating, so a hidden key cannot invalidate the iterator.
+        for key in tuple(self.lazy):
+            self.get(key)
+        return super().keys()
+
+    def items(self):
+        self.keys()
+        return super().items()
+
+    def values(self):
+        self.keys()
+        return super().values()
 
     def __iter__(self):
         return super().__iter__()  # Make dict(scope) use the mapping protocol too.
@@ -1576,22 +1614,28 @@ class _JourneyGlobals(dict):
         return dict(self)
 
 
-def _publish_mutation(key, original, value):
-    """Merge append-only lists and disjoint dict edits from concurrent snapshots."""
-    with _publish_lock:
-        current = shared_variables.get(key)
-        if current is not original:
-            if type(current) is list and type(value) is list and value[:len(original)] == original:
-                value = current + value[len(original):]
-            elif type(current) is dict and type(value) is dict:
-                merged = current.copy()
-                for name in original.keys() - value.keys():
-                    merged.pop(name, None)
-                for name, item in value.items():
-                    if name not in original or item != original[name]:
-                        merged[name] = item
-                value = merged
-        shared_variables[key] = value
+def _merge_changes(original, value, current):
+    """Apply one worker's additions and edits to the latest published data."""
+    if type(current) is not type(original) or type(value) is not type(original):
+        return value
+    if isinstance(value, (list, collections.deque)):
+        if len(value) >= len(original) and all(a == b for a, b in zip(original, value)):
+            merged = current.copy()
+            merged.extend(islice(value, len(original), None))
+            return merged
+    elif isinstance(value, set):
+        return (current - (original - value)) | (value - original)
+    elif isinstance(value, dict):
+        merged = current.copy()
+        for key in original.keys() - value.keys():
+            merged.pop(key, None)
+        for key, item in value.items():
+            if key not in original:
+                merged[key] = item
+            elif item != original[key]:
+                merged[key] = _merge_changes(original[key], item, current.get(key))
+        return merged
+    return value
 
 
 @contextmanager
@@ -1601,55 +1645,82 @@ def python_variables():
         yield shared_variables
         return
 
+    if hasattr(_browser_local, "active"):
+        yield _browser_local.active
+        return
     values = _browser_local.__dict__.setdefault("namespace", _JourneyGlobals())
     private = _browser_local.__dict__.setdefault("private", {})
-    before = Shared_Variable_Export()
+    store = shared_variables
+    before = _journey_inputs(store, private)
     values.refresh(before, private)
+    _browser_local.active = values
     try:
         yield values
     finally:
+        del _browser_local.active
         memo, values.memo = values.memo, {}
-        for key in before.keys() - values.keys() - values.hidden:
-            if key in private:
-                del private[key]
+        if store is shared_variables and not browser_processes.action_cancelled():
+            _publish_variables(store, private, before, values, memo)
+
+
+def _publish_variables(store, private, before, values, memo):
+    for key in before.keys() - dict.keys(values) - values.hidden:
+        if key in private:
+            del private[key]
+            continue
+        target = _variables_for(key) if key in _BROWSER_KEYS else store
+        if target.get(key) is before[key]:
+            target.pop(key, None)
+    published = {}
+    for key, value in dict.items(values):
+        if key in before and value is before[key]:
+            continue
+        if key not in _BROWSER_KEYS:
+            if not _plain_data(value):
+                private[key] = value
                 continue
-            target = _variables_for(key)
-            if target.get(key) is before[key]:
-                target.pop(key, None)
-        published = {}
-        for key, value in dict.items(values):
-            if key in before and value is before[key]:
+            mutation = key in before and memo.get(id(before[key]), before[key]) is value
+            if mutation:
+                try:
+                    if value == before[key]:
+                        continue
+                except RecursionError:
+                    pass  # Self-referential containers cannot compare by value.
+            # A function may retain the original list after this action.
+            value = copy.deepcopy(value, published)
+            if mutation:
+                with _publish_lock:
+                    current = store.get(key)
+                    if current is not before[key]:
+                        try:
+                            value = _merge_changes(before[key], value, current)
+                        except RecursionError:
+                            pass  # Cyclic containers have no unambiguous merge.
+                    store[key] = value
                 continue
-            if key not in _BROWSER_KEYS:
-                if not _plain_data(value):
-                    private[key] = value
-                    continue
-                mutation = key in before and memo.get(id(before[key]), before[key]) is value
-                if mutation:
-                    try:
-                        if value == before[key]:
-                            continue
-                    except RecursionError:
-                        pass  # Self-referential containers cannot compare by value.
-                # A function may retain the original list after this action.
-                value = copy.deepcopy(value, published)
-                if mutation:
-                    _publish_mutation(key, before[key], value)
-                    continue
-            private.pop(key, None)
-            _variables_for(key)[key] = value
+        private.pop(key, None)
+        target = _variables_for(key) if key in _BROWSER_KEYS else store
+        target[key] = value
+
+
+def _journey_inputs(store, private):
+    values = store.copy()
+    for key in _BROWSER_KEYS:
+        values.pop(key, None)
+    values.update(private)
+    values.update(_variables_for("selenium_driver"))
+    return values
 
 
 def Shared_Variable_Export():
-    """ Exports all shared variables if for some reason modules can't use the functions herein """
-    if browser_processes.parallel():
-        values = shared_variables.copy()
-        for key in _BROWSER_KEYS:
-            values.pop(key, None)
-        values.update(getattr(_browser_local, "private", {}))
-        values.update(_variables_for("selenium_driver"))
-        return values
-    return shared_variables
+    if not browser_processes.parallel():
+        return shared_variables
+    if hasattr(_browser_local, "active"):
+        return _browser_local.active.copy()
+    private = getattr(_browser_local, "private", {})
+    snapshot = _JourneyGlobals()
+    snapshot.refresh(_journey_inputs(shared_variables, private), private)
+    return snapshot
 
 
 def save_built_in_time_variable(string):

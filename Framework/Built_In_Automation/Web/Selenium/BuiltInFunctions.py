@@ -1323,7 +1323,10 @@ def Go_To_Link(dataset: Dataset) -> ReturnType:
                 .lower()
                 != browser_map[dependency["Browser"]]
             ):
-                if _close_sessions(driver_id) != "passed":
+                from .. import browser_sessions
+                closed = _close_sessions(driver_id)
+                browser_sessions.restore_active()
+                if closed != "passed":
                     return "zeuz_failed"
             CommonUtil.ExecLog(
                 sModuleInfo, "Browser not previously opened, doing so now", 1

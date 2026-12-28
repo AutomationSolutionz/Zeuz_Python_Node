@@ -604,3 +604,14 @@ def test_a_failing_handler_does_not_kill_the_thread(monkeypatch, tmp_path):
         node_watchdog.end_test_case()
 
     assert calls == [TC, "TEST-1731"]
+
+
+def test_disabled_watchdog_cancels_native_timer(clock, monkeypatch):
+    calls = []
+    monkeypatch.setattr(node_watchdog, "_arm_backstop", lambda: calls.append("arm"))
+    monkeypatch.setattr(node_watchdog, "_cancel_backstop", lambda: calls.append("cancel"))
+    monkeypatch.setenv(node_watchdog.QUIET_LIMIT_ENV, "0")
+    node_watchdog.begin_test_case("run", "test")
+    assert node_watchdog.check() is None
+    assert calls == ["cancel"]
+    node_watchdog.end_test_case()

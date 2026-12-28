@@ -81,8 +81,6 @@ bypass_data_set = []
 bypass_row = []
 loaded_modules = []
 load_testing = False
-loop_result_for_load_testing = True
-thread_pool = None
 step_exit_fail_called = False
 step_exit_pass_called = False
 
@@ -1793,6 +1791,8 @@ def Loop_Action_Handler(data, row, dataset_cnt):
         2
     )
 
+    previous = CommonUtil.load_testing
+    thread_pool = None
     try:
         skip = []
         result = True
@@ -1951,9 +1951,6 @@ def Loop_Action_Handler(data, row, dataset_cnt):
                     "passed"  # Make sure the result matches the string we set above
                 )
             else:
-                global load_testing
-                if load_testing:
-                    loop_result_for_load_testing = False
                 result = "zeuz_failed"
             return result
 
@@ -1961,9 +1958,7 @@ def Loop_Action_Handler(data, row, dataset_cnt):
         sub_set_cnt = 1  # Used in counting number of loops
         die = False  # Used to exit parent while loop
 
-        global load_testing
         load_testing = False
-        CommonUtil.load_testing = False
         normal_wait_time = 0
         total_time = 0
         distribution = []
@@ -2034,7 +2029,18 @@ def Loop_Action_Handler(data, row, dataset_cnt):
                     )
                     return "zeuz_failed"
 
-                global thread_pool
+                batch = _PerformanceBatch()
+                failed = threading.Event()
+
+                def run_iteration():
+                    try:
+                        outcome = batch(new_step_data.copy())
+                        if (outcome[0] if isinstance(outcome, tuple) else outcome) not in passed_tag_list:
+                            failed.set()
+                    except Exception as error:
+                        failed.set()
+                        CommonUtil.ExecLog(sModuleInfo, f"Load iteration failed: {error}", 3)
+
                 thread_pool = ThreadPoolExecutor(max_workers=total_thread)
 
                 total_loop = loop_len
@@ -2115,17 +2121,13 @@ def Loop_Action_Handler(data, row, dataset_cnt):
                     break  # Stop processing this while loop, and go back to regular SA
 
             elif loop_method == "exact":
-                for ndc in range(len(new_step_data)):  # For each data set in the sub-set
-                    # Build the sub-set and execute
-                    if load_testing:
-                        thread_pool.submit(build_subset, [new_step_data[ndc]])
-                        if not loop_result_for_load_testing:
-                            CommonUtil.load_testing = False
-                            return result, skip
-                    else:
-                        result = build_subset([new_step_data[ndc]])
+                if load_testing:
+                    # One owner per iteration, including all its actions and cleanup.
+                    thread_pool.submit(run_iteration)
+                else:
+                    for index in new_step_data:
+                        result = build_subset([index])
                         if result in failed_tag_list:
-                            CommonUtil.load_testing = False
                             return result, skip
 
                 # Check if we hit our set number of loops
@@ -2249,6 +2251,8 @@ def Loop_Action_Handler(data, row, dataset_cnt):
 
         if load_testing:
             thread_pool.shutdown()
+            if failed.is_set():
+                result = "zeuz_failed"
 
             performance_end_time = datetime.fromtimestamp(time.time(), tz=pytz.UTC).strftime("%Y-%m-%d %H:%M:%S")
             performance_end_counter = time.perf_counter()
@@ -2275,11 +2279,14 @@ def Loop_Action_Handler(data, row, dataset_cnt):
                 json.dump(CommonUtil.performance_report, f, indent=2)
             sr.Set_Shared_Variables("performance_report", CommonUtil.performance_report)
 
-        CommonUtil.load_testing = False
         return result, skip
-    except Exception as e:
-        CommonUtil.load_testing = False
+    except Exception:
         return CommonUtil.Exception_Handler(sys.exc_info())
+    finally:
+        CommonUtil.load_testing = previous
+        if thread_pool is not None:
+            batch.end()
+            thread_pool.shutdown(wait=False)
 
 
 @vtimed_func("SA.Conditional_Action_Handler")
