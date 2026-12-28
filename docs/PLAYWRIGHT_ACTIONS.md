@@ -150,8 +150,12 @@ different RunID arrives. A local run can finish without this metadata.
 Each concurrent performance journey owns its browser sessions. Driver IDs
 can repeat in different journeys. An action deadline can interrupt only the
 local browser identified by that action. An application-level `TimeoutError`
-fails the action without interrupting retained browsers. If a timed-out worker
-is still running at the run boundary, the node withholds completion.
+fails the action without interrupting retained browsers. Queue time counts
+toward the action timeout. Expired actions are skipped, and new actions fail
+promptly while the worker is still running a timed-out action. Internal browser
+cleanup stays queued on the owner thread even if the caller stops waiting.
+If a timed-out worker is still running at the run boundary, the node withholds
+completion.
 
 The node closes Selenium sessions and Playwright's Selenium bridges, contexts,
 browsers and runtime. It checks its own browser, driver and Xvfb process trees

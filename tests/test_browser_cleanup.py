@@ -144,13 +144,51 @@ def test_partial_launch_closes_browser_and_transport(node, monkeypatch):
     assert not pw._browser_state.playwright_details
 
 
+def test_followup_action_fails_before_submission_to_stuck_owner(node, monkeypatch):
+    worker = actions._action_worker
+    release = threading.Event()
+
+    def blocked(_):
+        release.wait(5)
+
+    blocked._zeuz_thread_affine = True
+    monkeypatch.setattr(actions, "_get_action_timeout", lambda: 0.1)
+    try:
+        assert actions._run_action_with_timeout(blocked, []) == "zeuz_failed"
+        assert worker.is_stuck()
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "run", lambda *a, **kw: pytest.fail("queued behind expired action"))
+            assert actions._run_action_with_timeout(blocked, []) == "zeuz_failed"
+            assert actions._run_action_with_timeout(lambda _: "passed", []) == "zeuz_failed"
+    finally:
+        release.set()
+    assert not worker.is_stuck(grace=2)
+    assert worker.run(threading.get_ident, (), 2) == worker.thread.ident
+
+
+def test_worker_checks_deadline_even_before_waiter_marks_timeout(node, monkeypatch):
+    worker = actions._action_worker
+    called = threading.Event()
+    # Advance time between submission and dispatch without delaying the caller.
+    ticks = iter([10.0, 12.0])
+    monkeypatch.setattr(actions, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    with pytest.raises(actions._ActionDeadlineExceeded):
+        worker.run(called.set, (), 1)
+    assert not called.is_set()
+
+
 def test_timeout_queues_cleanup_on_original_worker(node):
     release = threading.Event()
     closed = threading.Event()
+    calls = []
+
+    def close():
+        calls.append(("close", threading.get_ident()))
+        closed.set()
 
     def hung_action():
         pw._browser_state.playwright_details["one"] = {
-            "browser": SimpleNamespace(close=closed.set)
+            "browser": SimpleNamespace(close=close)
         }
         release.wait(3)
 
@@ -158,10 +196,13 @@ def test_timeout_queues_cleanup_on_original_worker(node):
     try:
         with pytest.raises(TimeoutError):
             worker.run(hung_action, (), 0.05)
+        with pytest.raises(actions._ActionDeadlineExceeded):
+            worker.run(calls.append, ("expired",), 0.05)
         assert not actions.close_playwright_sessions(timeout=0.05)
     finally:
         release.set()
     assert closed.wait(2)
+    assert calls == [("close", worker.thread.ident)]
 
 
 def test_survivor_cleanup_is_scoped_to_registered_tree(node):
@@ -674,6 +715,58 @@ def test_real_parallel_browser_survives_failed_sibling(
         assert second.result(timeout=35) == ("passed", [])
     assert owned[0] != owned[1]
     assert not processes.snapshot()
+
+
+@pytest.mark.parametrize("backend", ["selenium", "playwright"])
+def test_real_expired_queued_click_never_reaches_retained_browser(chrome, node, backend):
+    worker = actions._action_worker
+    entered, release = threading.Event(), threading.Event()
+    html = '<button onclick="document.title=1">Submit</button><title>0</title>'
+
+    def open_session():
+        if backend == "playwright":
+            page = pw._launch([])["page"]
+            page.set_content(html)
+            return page
+        assert node.Open_Browser("ChromeHeadless", chrome) == "passed"
+        driver = node.get_driver()
+        driver.get("data:text/html," + html)
+        return driver
+
+    def block():
+        entered.set()
+        release.wait(5)
+
+    def click():
+        if backend == "playwright":
+            pw.get_page().click("button")
+        else:
+            node.get_driver().find_element("tag name", "button").click()
+
+    def title():
+        if backend == "playwright":
+            assert pw.get_page() is session
+            return session.title()
+        assert node.get_driver() is session
+        return session.title
+
+    session = worker.run(open_session, (), 30)
+    owned = processes.snapshot()
+    # The owner is busy but still within its own budget when the click expires.
+    with ThreadPoolExecutor(1) as pool:
+        first = pool.submit(worker.run, block, (), None)
+        try:
+            assert entered.wait(2)
+            with pytest.raises(actions._ActionDeadlineExceeded):
+                worker.run(click, (), 0.05)
+        finally:
+            release.set()
+        first.result(timeout=2)
+    assert worker.run(title, (), 5) == "0"
+    worker.run(click, (), 5)
+    assert worker.run(title, (), 5) == "1"
+    main.cleanup_driver_instances()
+    assert owned and not processes._live(owned)
 
 
 def test_real_retained_login_and_targeted_timeout(deployment, chrome, monkeypatch):

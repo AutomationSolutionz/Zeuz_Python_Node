@@ -106,7 +106,7 @@ _action_worker_local = threading.local()
 
 
 class _ActionDeadlineExceeded(TimeoutError):
-    """Only raised by the worker when its caller's deadline expires."""
+    """The action exceeded its budget while queued or running."""
 
     def __init__(self, action):
         super().__init__("Worker deadline exceeded")
@@ -134,12 +134,15 @@ class _ActionTimeoutWorker:
             item = self._in_q.get()
             if item is None:
                 return
-            job, func, args, result = item
+            job, func, args, result, deadline = item
             with self._state_lock:
                 self._running_job = job
                 if self._cancelled:
                     job.cancelled.set()
             try:
+                # The waiter may not have resumed yet when a queued action expires.
+                if deadline is not None and (job.cancelled.is_set() or time.monotonic() >= deadline):
+                    raise _ActionDeadlineExceeded(job)
                 with browser_processes.action_scope(job, self.journey):
                     result.set_result(func(*args))
             except BaseException as error:
@@ -169,12 +172,12 @@ class _ActionTimeoutWorker:
     def retire(self):
         self._in_q.put(None)
 
-    def run(self, func, args, timeout):
-        # Each call receives its own result, even when a late action and
-        # cleanup have different waiting threads. Only wait() sets a deadline.
+    def run(self, func, args, timeout, *, cleanup=False):
+        # Cleanup must run on this owner even if its caller stops waiting.
+        deadline = None if cleanup or timeout is None else time.monotonic() + timeout
         result = concurrent.futures.Future()
         job = browser_processes.Action()
-        self._in_q.put((job, func, args, result))
+        self._in_q.put((job, func, args, result, deadline))
         done, _ = concurrent.futures.wait([result], timeout=timeout)
         if not done:
             job.cancelled.set()
@@ -199,7 +202,7 @@ def close_playwright_sessions(timeout=15):
     if worker is None or threading.current_thread() is worker.thread:
         return pw._teardown() == "passed"
     try:
-        return worker.run(pw._teardown, (), timeout) == "passed"
+        return worker.run(pw._teardown, (), timeout, cleanup=True) == "passed"
     except _ActionDeadlineExceeded:
         node_health.track_timed_out_worker(worker)
         CommonUtil.ExecLog(MODULE_NAME, "Timed out waiting for Playwright shutdown", 3)
@@ -271,7 +274,7 @@ def _run_performance_journey(action_indices, worker=None, failed_cleanup=None):
             verified = False
             CommonUtil.ExecLog(MODULE_NAME, f"Performance browser snapshot failed: {error}", 3)
         try:
-            closed = worker.run(_close_journey, (), _JOURNEY_CLOSE_TIMEOUT)
+            closed = worker.run(_close_journey, (), _JOURNEY_CLOSE_TIMEOUT, cleanup=True)
         except Exception as error:
             closed = False
             node_health.track_timed_out_worker(worker)
@@ -334,6 +337,13 @@ def _run_action_with_timeout(run_function, data_set):
 
     if _action_worker is None:
         _action_worker = _ActionTimeoutWorker()
+    elif _action_worker.is_stuck(grace=0.01):
+        CommonUtil.ExecLog(
+            sModuleInfo,
+            "An earlier action timed out and is still running. Skipping this action.",
+            3,
+        )
+        return "zeuz_failed"
 
     try:
         return _action_worker.run(run_function, (data_set,), timeout if timeout > 0 else None)
