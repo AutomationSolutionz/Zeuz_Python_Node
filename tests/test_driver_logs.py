@@ -335,6 +335,34 @@ def test_native_failed_replacement_quit_releases_archives(native):
     assert replacement.get_log("browser") == []
 
 
+def test_late_log_read_is_archived_once_and_does_not_queue_more_polls(session, monkeypatch):
+    state, output = session
+    driver = state["selenium_bridge"]
+    logs = state["bridge_logs"]
+    original_read = logs._read
+    release = threading.Event()
+    calls = []
+
+    def delayed(kind):
+        calls.append(kind)
+        release.wait(5)
+        return [{"message": "late"}]
+
+    monkeypatch.setattr(driver_logs, "LOG_READ_TIMEOUT", 0.1)
+    monkeypatch.setattr(logs, "_read", delayed)
+    try:
+        actions.write_browser_logs()
+        actions.write_browser_logs()
+        assert calls == ["browser"]
+        assert any("TimeoutError" in message and level == 2 for message, level, _ in output)
+    finally:
+        release.set()
+    monkeypatch.setattr(logs, "_read", original_read)
+    driver.emit("browser", "current")
+    assert [row["message"] for row in driver.get_log("browser")] == ["late", "current"]
+    assert driver.get_log("browser") == []
+
+
 def test_close_does_not_wait_for_a_stuck_driver_read():
     entered, finish = threading.Event(), threading.Event()
 

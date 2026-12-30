@@ -15,6 +15,7 @@ from Framework import MainDriverApi as main
 from Framework.Built_In_Automation.Sequential_Actions import (
     sequential_actions as actions,
 )
+from Framework.Built_In_Automation.Web import driver_logs
 from Framework.Built_In_Automation.Web.Playwright import BuiltInFunctions as pw
 from Framework.Utilities import browser_processes as processes
 
@@ -842,6 +843,54 @@ def test_real_retained_login_and_targeted_timeout(deployment, chrome, monkeypatc
     ]
     assert not processes._live(owned)
     assert not actions.node_health.stuck_threads()
+
+
+def test_real_mixed_log_timeout_preserves_completed_action_and_both_browsers(
+    chrome, node, monkeypatch
+):
+    release = threading.Event()
+    reads, interrupted = [], []
+    worker = actions._action_worker
+
+    def stall(name):
+        def read(kind):
+            reads.append((name, kind))
+            release.wait(5)
+            return []
+
+        return read
+
+    def open_pair():
+        state = pw._launch([("driver id", "optional parameter", "portal")])
+        state["bridge_logs"]._read = stall("portal")
+        assert node.Open_Browser("ChromeHeadless", chrome, "admin") == "passed"
+        node._publish_active_browser()
+        node.get_driver().get("data:text/html,<title>admin</title>")
+        node.selenium_details["admin"]["logs"]._read = stall("admin")
+
+    worker.run(open_pair, (), 20)
+    monkeypatch.setattr(processes, "interrupt_browser", interrupted.append)
+    monkeypatch.setattr(actions.CommonUtil, "TakeScreenShot", lambda *a, **kw: None)
+    monkeypatch.setattr(actions.CommonUtil, "action_perf", [])
+    monkeypatch.setattr(actions, "load_testing", False)
+    # A single log read can take longer than the business action's entire budget.
+    monkeypatch.setattr(actions, "_get_action_timeout", lambda: 0.3)
+    monkeypatch.setattr(driver_logs, "LOG_READ_TIMEOUT", 0.5)
+    row = ("get current url", "selenium action", "admin_url")
+    try:
+        assert actions.Action_Handler([row], row, False) == "passed"
+        assert main.shared.shared_variables["admin_url"].startswith("data:")
+        assert reads == [("admin", "browser")]
+        # Force the inactive bridge to stall at step end. Neither pending read
+        # should prevent the next action on the same worker.
+        actions._flush_browser_logs(step_end=True)
+        assert reads == [("admin", "browser"), ("portal", "browser")]
+        assert actions.Action_Handler([row], row, False) == "passed"
+        assert not interrupted and not actions.node_health.stuck_threads()
+        assert worker.run(lambda: pw.get_page().title(), (), 2) == ""
+        assert node.get_driver().title == "admin"
+    finally:
+        release.set()
 
 
 def test_real_selenium_deadline_spares_retained_sibling(chrome, node):

@@ -111,11 +111,18 @@ redirects continue normally. Chromium preferences and WebDriver logging preferen
 are reported as unsupported on Firefox/WebKit. Raw WebDriver logging requires a
 working Selenium compatibility bridge.
 
-ZeuZ drains the bridge's browser console queue and any enabled performance queue
-at step boundaries, including failed steps. During long loops it also checks the
-active bridge after actions, at most once every two seconds. This works with
+ZeuZ drains browser console logs and enabled performance logs for retained
+Selenium drivers and Playwright bridges at step boundaries, including failed
+steps. During long loops it also checks the active driver after successful
+actions, at most once every two seconds. This works with
 `zeuz_auto_teardown=False` and keeps the same browser and login. Set
 `zeuz_collect_browser_log=False` to suppress console output in the test report.
+
+Automatic collection runs outside the action timeout. ZeuZ waits up to one
+second per managed WebDriver log read. If a read takes longer, ZeuZ warns and
+skips further polls of that driver until the read finishes. Late records are
+available to raw log readers while the session remains open. A slow log read
+does not trigger browser termination or change the completed action's result.
 
 Each bridge keeps unread entries in private, compressed temporary files. Raw
 `get_log("browser")` and `get_log("performance")` calls return the saved and live

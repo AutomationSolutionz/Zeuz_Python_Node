@@ -482,14 +482,18 @@ def _write_console(rows):
 
 
 @vtimed_func("SA.write_browser_logs")
-def write_browser_logs(_data_set=(), *, step_end=True):
+def write_browser_logs(step_end=True):
     if browser_processes.action_cancelled():
         return
     try:
         pw = sys.modules.get("Framework.Built_In_Automation.Web.Playwright.BuiltInFunctions")
         enabled = _console_enabled()
-        if pw is not None:
+        # Each backend remembers its last driver ID even when the other is active.
+        active = sr.Get_Shared_Variables("zeuz_active_browser_backend", log=False)
+        if pw is not None and (step_end or active == "playwright"):
             pw.flush_bridge_logs(_write_console if enabled else None, force=step_end)
+        if browser_processes.action_cancelled() or (not step_end and active == "playwright"):
+            return
         driver = sr.Get_Shared_Variables("selenium_driver", log=False)
         native = sys.modules.get("Framework.Built_In_Automation.Web.Selenium.BuiltInFunctions")
         if native is not None and native.flush_driver_logs(
@@ -509,18 +513,31 @@ def write_browser_logs(_data_set=(), *, step_end=True):
         CommonUtil.ExecLog(MODULE_NAME, f"Unable to collect browser logs: {type(error).__name__}", 2)
 
 
-write_browser_logs._zeuz_thread_affine = True
+_LOG_FLUSH_TIMEOUT = 5
 
 
-def _flush_step_logs():
-    # Never replace a failed action's exception with an error scheduling logging.
+def _flush_browser_logs(*, step_end):
+    """Poll on the owner with a separate deadline and no browser recovery."""
     try:
+        worker = _action_worker
         driver = sr.Get_Shared_Variables("selenium_driver", log=False)
         native = sys.modules.get("Framework.Built_In_Automation.Web.Selenium.BuiltInFunctions")
-        if ((_action_worker is not None and _action_worker.owns_playwright)
-                or (native is not None and native._session().selenium_details)
-                or callable(getattr(driver, "get_log", None))):
-            _run_action_with_timeout(write_browser_logs, [])
+        if not (
+            callable(getattr(driver, "get_log", None))
+            or (step_end and worker is not None and worker.owns_playwright)
+            or (step_end and native is not None and native._session().selenium_details)
+        ):
+            return
+        if worker is None or browser_processes.parallel() or load_testing:
+            write_browser_logs(step_end)
+        elif getattr(_action_worker_local, "in_worker", False):
+            # Nested actions share their caller's deadline. The outer action
+            # or step will poll after the worker returns.
+            return
+        elif not worker.is_stuck():
+            worker.run(write_browser_logs, (step_end,), _LOG_FLUSH_TIMEOUT)
+    except _ActionDeadlineExceeded:
+        CommonUtil.ExecLog(MODULE_NAME, "Timed out collecting browser logs", 2)
     except Exception as error:
         CommonUtil.ExecLog(MODULE_NAME, f"Unable to flush browser logs: {type(error).__name__}", 2)
 
@@ -1421,7 +1438,7 @@ def Sequential_Actions(
         result, _ = Run_Sequential_Actions([], debug_actions)
         return result
     finally:
-        _flush_step_logs()
+        _flush_browser_logs(step_end=True)
 
 
 def Run_Sequential_Actions(
@@ -2803,22 +2820,20 @@ def Action_Handler(_data_set, action_row, _bypass_bug=True):
         elif module in CommonUtil.global_sleep and "_all_" in CommonUtil.global_sleep[module]:
             time.sleep(CommonUtil.global_sleep[module]["_all_"]["pre"])
         action = run_function
-        if use_playwright_worker or module == "selenium":
+        if use_playwright_worker:
             def run_browser_action(rows):
-                if use_playwright_worker:
-                    CommonUtil.TakeScreenShot(function, pre_action=True)
-                try:
-                    value = run_function(rows)
-                    if use_playwright_worker:
-                        CommonUtil.TakeScreenShot(function)
-                    return value
-                finally:
-                    # Long loops may go minutes without a step boundary.
-                    write_browser_logs(step_end=False)
-            run_browser_action._zeuz_thread_affine = use_playwright_worker
+                CommonUtil.TakeScreenShot(function, pre_action=True)
+                value = run_function(rows)
+                CommonUtil.TakeScreenShot(function)
+                return value
+            run_browser_action._zeuz_thread_affine = True
             action = run_browser_action
         with vtimed(f"SA.run_action [{module}.{function}]"):
             result = _run_action_with_timeout(action, data_set)
+        # Long loops may go minutes without a step boundary. Optional log
+        # collection must never consume the action deadline or change its result.
+        if (use_playwright_worker or module == "selenium") and result not in failed_tag_list:
+            _flush_browser_logs(step_end=False)
         if post_sleep:
             time.sleep(post_sleep)
         elif module in CommonUtil.global_sleep and "_all_" in CommonUtil.global_sleep[module]:

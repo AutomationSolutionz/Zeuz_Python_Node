@@ -331,6 +331,8 @@ def _close_selenium_bridge(state):
 def flush_bridge_logs(write_console, *, force=False):
     """Poll the active bridge during loops and every retained bridge at step end."""
     for driver_id, state in _browser_state.playwright_details.items():
+        if browser_processes.action_cancelled():
+            return
         logs = state.get("bridge_logs")
         if logs is not None and (force or driver_id == _browser_state.current_driver_id):
             logs.flush(write_console, _log, force=force)

@@ -5,7 +5,11 @@ import json
 import tempfile
 import threading
 import time
+from concurrent.futures import Future
 from contextlib import contextmanager
+
+
+LOG_READ_TIMEOUT = 1.0
 
 
 def performance_enabled(capabilities):
@@ -20,7 +24,8 @@ class DriverLogs:
 
     WebDriver reads are destructive. Save drained batches until the raw reader
     asks for them, or a capture boundary explicitly clears performance events.
-    No timer thread touches the driver or shares records between sessions.
+    Only automatic WebDriver log reads may finish in the background. Playwright
+    objects and report writes stay on the calling thread.
     """
 
     def __init__(self, driver, capabilities):
@@ -54,16 +59,40 @@ class DriverLogs:
                 )
 
     def drain(self, kind):
-        with self._read_lock:
-            # A failed disk write must not lose the batch we already removed
-            # from WebDriver. Leave subsequent events there until a raw read.
-            with self._lock:
-                if self._closed or kind in self._pending:
-                    return []
-            rows = self._read(kind)
-            if not rows:
+        # Do not queue more reads behind a slow command. Keep the lock until
+        # its destructive read is archived, even if the caller stops waiting.
+        if not self._read_lock.acquire(blocking=False):
+            return []
+        result = Future()
+
+        def collect():
+            try:
+                try:
+                    rows = self._collect(kind)
+                finally:
+                    self._read_lock.release()
+            except Exception as error:
+                result.set_exception(error)
+            else:
+                result.set_result(rows)
+
+        try:
+            threading.Thread(target=collect, name="zeuz_driver_log", daemon=True).start()
+        except Exception:
+            self._read_lock.release()
+            raise
+        return result.result(timeout=LOG_READ_TIMEOUT)
+
+    def _collect(self, kind):
+        # A failed disk write must not lose the batch we already removed
+        # from WebDriver. Leave subsequent events there until a raw read.
+        with self._lock:
+            if self._closed or kind in self._pending:
                 return []
-            return self._archive(kind, rows)
+        rows = self._read(kind)
+        if not rows:
+            return []
+        return self._archive(kind, rows)
 
     def _archive(self, kind, rows):
         with self._lock:
