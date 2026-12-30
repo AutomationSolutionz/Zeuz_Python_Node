@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import shutil
 import threading
 import time
@@ -16,6 +17,12 @@ from Framework.Built_In_Automation.Web.Playwright import (
     BuiltInFunctions as playwright_actions,
 )
 from Framework.Built_In_Automation.Sequential_Actions import sequential_actions
+
+
+def _chrome_options():
+    if os.environ.get("CHROME_BIN"):
+        return {"executable_path": os.environ["CHROME_BIN"]}
+    return {"channel": "chrome"}
 
 
 def test_declaration_parity_and_callables():
@@ -802,7 +809,7 @@ def test_tab_wait_rejects_invalid_values(monkeypatch):
 @pytest.mark.parametrize("closed_target", ["active", "popup", "last_page", "context", "browser"])
 def test_go_to_link_recovers_closed_cached_target(page, monkeypatch, closed_target):
     browser_type = page.context.browser.browser_type
-    browser = browser_type.launch(channel="chrome", headless=True)
+    browser = browser_type.launch(**_chrome_options(), headless=True)
     context = browser.new_context()
     context.add_cookies([{
         "name": "login", "value": "retained", "domain": "example.test", "path": "/",
@@ -820,6 +827,10 @@ def test_go_to_link_recovers_closed_cached_target(page, monkeypatch, closed_targ
     }
     other = {"page": object()}
     shared = {"dependency": {"Browser": "Chromium Headless"}}
+    if os.environ.get("CHROME_BIN"):
+        shared["dependency"]["Browser"] = "ChromeHeadless"
+        monkeypatch.setattr("Framework.Built_In_Automation.Web.Selenium.utils.ChromeForTesting", lambda: SimpleNamespace(
+            setup_chrome_for_testing=lambda *_: (os.environ["CHROME_BIN"], None)))
     monkeypatch.setattr(playwright_actions._browser_state, "playwright_details", {
         "portal": state, "other": other,
     })
@@ -1195,7 +1206,7 @@ def test_selenium_launch_rows_apply_browser_policies(page, browser_policy_server
     monkeypatch.setattr(playwright_actions, "_attach_selenium_bridge", lambda *_args: None)
     monkeypatch.setattr(playwright_actions, "_set_active", lambda *_args: None)
     monkeypatch.setattr("Framework.Built_In_Automation.Web.Selenium.utils.ChromeForTesting", lambda: SimpleNamespace(
-        setup_chrome_for_testing=lambda *_args: (None, None)))
+        setup_chrome_for_testing=lambda *_args: (os.environ.get("CHROME_BIN"), None)))
     state = playwright_actions._launch([
         ("capabilities", "shared capability", '{"goog:loggingPrefs": {"performance": "ALL"}}'),
         ("add_argument", "chromium option", json.dumps(arguments)),
@@ -1221,7 +1232,7 @@ def test_selenium_performance_capability_preserves_raw_get_log(page, browser_pol
     if not driver_path:
         pytest.skip("A matching ChromeDriver is required for the compatibility bridge")
     port = playwright_actions._free_local_port()
-    browser = page.context.browser.browser_type.launch(channel="chrome", headless=True, args=[
+    browser = page.context.browser.browser_type.launch(**_chrome_options(), headless=True, args=[
         f"--remote-debugging-port={port}", "--remote-debugging-address=127.0.0.1",
     ])
     state = {}
@@ -1236,7 +1247,13 @@ def test_selenium_performance_capability_preserves_raw_get_log(page, browser_pol
             tab.context, tab, preferences["notifications"])
         playwright_actions._attach_selenium_bridge(state, "chrome", f"127.0.0.1:{port}", driver_path)
         assert state["selenium_bridge"] is not None
+        monkeypatch.setattr(playwright_actions._browser_state, "playwright_details", {"main": state})
         tab.goto(browser_policy_server)
+        tab.evaluate("console.error('bridge-console-message')")
+        playwright_actions.flush_bridge_logs(lambda rows: None, force=True)
+        bridge = state["selenium_bridge"]
+        assert any("bridge-console-message" in r["message"] for r in bridge.get_log("browser"))
+        assert not any("bridge-console-message" in r["message"] for r in bridge.get_log("browser"))
         logs = state["selenium_bridge"].get_log("performance")
         events = [json.loads(entry["message"])["message"] for entry in logs]
         assert any(event["method"] == "Network.responseReceived" for event in events)
@@ -1262,6 +1279,52 @@ def test_selenium_performance_capability_preserves_raw_get_log(page, browser_pol
             ]) == "passed"
         assert drained == ["performance"] * 6
         assert tab.evaluate("navigator.permissions.query({name: 'notifications'}).then(p => p.state)") == "granted"
+    finally:
+        playwright_actions._close_selenium_bridge(state)
+        browser.close()
+
+
+def test_real_reused_bridge_drains_both_queues_between_steps(page, browser_policy_server, monkeypatch):
+    """Measure the native queues, not just the Python wrapper's return values."""
+    driver_path = shutil.which("chromedriver")
+    if not driver_path:
+        pytest.skip("A matching ChromeDriver is required for the compatibility bridge")
+    port = playwright_actions._free_local_port()
+    browser = page.context.browser.browser_type.launch(
+        **_chrome_options(), headless=True, args=[f"--remote-debugging-port={port}"],
+    )
+    state = {"selenium_capabilities": {"goog:loggingPrefs": {"performance": "ALL"}}}
+    monkeypatch.setattr(playwright_actions._browser_state, "playwright_details", {"main": state})
+    reported = []
+    monkeypatch.setattr(sequential_actions.CommonUtil, "ExecLog",
+                        lambda _, msg, level, **kw: reported.append(msg) if level == 6 else None)
+    try:
+        tab = browser.new_page()
+        playwright_actions._attach_selenium_bridge(state, "chrome", f"127.0.0.1:{port}", driver_path)
+        driver = state["selenium_bridge"]
+        assert driver is not None
+        monkeypatch.setattr(sequential_actions.sr, "shared_variables", {
+            "selenium_driver": driver, "zeuz_auto_teardown": False, "zeuz_collect_browser_log": "on",
+        })
+        tab.goto(browser_policy_server)
+        tab.evaluate("document.cookie = 'login=retained'")
+        for step in range(8):
+            tab.evaluate("""async step => {
+                for (let i = 0; i < 100; i++) console.error('case-' + step + '-' + i + ':' + 'x'.repeat(2048));
+                await fetch('/step-' + step).then(r => r.text());
+            }""", step)
+            sequential_actions.write_browser_logs()
+            # Bypass the bridge to detect retention deterministically across platforms.
+            for kind in ("browser", "performance"):
+                assert all(f"case-{step}-" not in row["message"] and f"/step-{step}" not in row["message"]
+                           for row in type(driver).get_log(driver, kind))
+        assert tab.evaluate("document.cookie") == "login=retained"
+        console = [r["message"] for r in driver.get_log("browser") if "case-" in r["message"]]
+        assert len(console) == 800
+        assert console == [msg for msg in reported if "case-" in msg]
+        events = [json.loads(row["message"])["message"] for row in driver.get_log("performance")]
+        urls = [e["params"]["request"]["url"] for e in events if e["method"] == "Network.requestWillBeSent"]
+        assert all(urls.count(f"{browser_policy_server}/step-{step}") == 1 for step in range(8))
     finally:
         playwright_actions._close_selenium_bridge(state)
         browser.close()
@@ -2078,15 +2141,17 @@ def test_selenium_bridge_attach_publish_and_close(monkeypatch, browser_name, log
 
 @pytest.fixture(scope="module")
 def page():
-    if not shutil.which("google-chrome"):
+    if not os.environ.get("CHROME_BIN") and not shutil.which("google-chrome"):
         pytest.skip("System Chrome is unavailable")
     from playwright.sync_api import sync_playwright
 
     manager = sync_playwright().start()
     try:
-        browser = manager.chromium.launch(channel="chrome", headless=True)
+        browser = manager.chromium.launch(**_chrome_options(), headless=True)
     except Exception as error:
         manager.stop()
+        if os.environ.get("CHROME_BIN"):
+            raise
         pytest.skip(f"System Chrome cannot launch: {error}")
     page = browser.new_page()
     page.set_content("""
@@ -2141,6 +2206,128 @@ def page():
 def test_locator_grammar(page, rows, expected):
     element = LocateElement.Get_Element(rows, page, element_wait=0.5)
     assert element.inner_text() == expected
+
+
+def test_wait_disable_skips_absent_class_xpath_and_rechecks_each_poll(page, monkeypatch):
+    from playwright.sync_api import Locator
+
+    rows = [
+        ("type", "parent parameter", "spinner"),
+        ("*class", "element parameter", "fadeIn"),
+        ("wait disable", "action", "60"),
+    ]
+    counts = []
+    original = Locator.count
+
+    def count(locator):
+        counts.append(str(locator))
+        return original(locator)
+
+    monkeypatch.setattr(Locator, "count", count)
+    target = page.context.browser.new_page()
+    try:
+        target.set_content('<div type="spinner"></div>')
+        assert LocateElement.Get_Element(rows, target, element_wait=0.12) == "zeuz_failed"
+        assert counts
+        assert not any("xpath=" in selector for selector in counts)
+
+        target.evaluate("""() => {
+            setTimeout(() => document.querySelector('div').innerHTML =
+                '<span class="ng-fadeIn">Loading</span>', 80)
+        }""")
+        found = LocateElement.Get_Element(rows, target, element_wait=1)
+        assert found.inner_text() == "Loading"
+        assert any("xpath=" in selector for selector in counts)
+        target.set_content('<span class="ng-fadeIn">Wrong parent</span>'
+                           '<div type="spinner"><span class="ng-fadeIn" hidden>Hidden</span></div>')
+        assert LocateElement.Get_Element(rows, target, element_wait=0) == "zeuz_failed"
+        hidden = rows + [("allow hidden", "optional option", "yes")]
+        assert LocateElement.Get_Element(hidden, target, element_wait=0).text_content() == "Hidden"
+        target.locator('div').evaluate("""el => {
+            el.insertAdjacentHTML('beforeend', '<span class="fadeIn">Visible</span>')
+        }""")
+        assert LocateElement.Get_Element(rows, target, element_wait=0).inner_text() == "Visible"
+    finally:
+        target.close()
+
+
+def test_wait_disable_retains_login_and_page_state(page, browser_policy_server, monkeypatch):
+    from Framework.Built_In_Automation.Sequential_Actions import common_functions
+
+    tab = page.context.browser.new_page()
+    monkeypatch.setattr(common_functions.sr, "shared_variables", {
+        "common_driver": tab, "zeuz_auto_teardown": False,
+    })
+    try:
+        tab.goto(browser_policy_server)
+        tab.evaluate("""() => {
+            document.cookie = "login=retained"
+            localStorage.setItem("account", "test")
+            document.body.innerHTML = '<div class="loader">Loading</div>'
+            setTimeout(() => document.querySelector('.loader').remove(), 250)
+        }""")
+        rows = [("class", "element parameter", "loader"), ("wait disable", "action", "5")]
+        assert common_functions.Wait_For_Element(rows) == "passed"
+        assert tab.locator(".loader").count() == 0
+        assert tab.evaluate("document.cookie") == "login=retained"
+        assert tab.evaluate("localStorage.account") == "test"
+    finally:
+        tab.close()
+
+
+def test_wait_disable_probe_error_retries_original_locator(page, monkeypatch):
+    from playwright.sync_api import Error, Locator
+
+    original = Locator.count
+    failed = []
+
+    def count(locator):
+        if "css:light=" in str(locator):
+            failed.append(locator)
+            raise Error("Probe unavailable")
+        return original(locator)
+
+    monkeypatch.setattr(Locator, "count", count)
+    rows = [("class", "element parameter", "item"), ("wait disable", "action", "1")]
+    assert LocateElement.Get_Element(rows, page, element_wait=0).inner_text() == "one"
+    assert len(failed) == 1
+
+
+@pytest.mark.parametrize("selector,value", [
+    ("xpath", "//button[@id='SAVE-One']"), ("css", "#SAVE-One"),
+])
+def test_wait_disable_raw_selector_overrides_missing_class(page, selector, value):
+    rows = [
+        ("*class", "element parameter", "absent"),
+        (selector, "optional parameter", value),
+        ("wait disable", "action", "1"),
+    ]
+    assert LocateElement.Get_Element(rows, page, element_wait=0).inner_text() == "Save now"
+
+
+@pytest.mark.parametrize("index,expected,checks", [
+    (None, "one", 1), ("1", "two", 2), ("-1", "three", 3), ("4", None, 3),
+])
+def test_playwright_stops_at_requested_visible_match(page, monkeypatch, index, expected, checks):
+    seen = []
+    visible = LocateElement._playwright_is_visible
+
+    def check(candidate):
+        seen.append(candidate)
+        return visible(candidate)
+
+    monkeypatch.setattr(LocateElement, "_playwright_is_visible", check)
+    rows = [("class", "element parameter", "item")]
+    if index is not None:
+        rows.append(("index", "element parameter", index))
+    result = LocateElement.Get_Element(rows, page, element_wait=0)
+    assert len(seen) == checks
+    if expected is None:
+        assert result == "zeuz_failed"
+    else:
+        assert result.inner_text() == expected
+    all_items = LocateElement.Get_Element(rows, page, element_wait=0, return_all_elements=True)
+    assert [item.inner_text() for item in all_items] == ["one", "two", "three"]
 
 
 @pytest.mark.parametrize("parameter_type", ["optional parameter", "optional option"])

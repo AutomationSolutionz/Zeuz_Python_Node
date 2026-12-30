@@ -8,8 +8,10 @@ import json
 import inspect, sys, time, collections
 import string
 import random
+import threading
+from contextlib import contextmanager
 import re
-from Framework.Utilities import CommonUtil
+from Framework.Utilities import CommonUtil, browser_processes
 from Framework.Utilities.CommonUtil import passed_tag_list, failed_tag_list
 from datetime import datetime
 from dateutil.relativedelta import relativedelta
@@ -25,6 +27,23 @@ attachment_variables = {}
 
 MODULE_NAME = inspect.getmodulename(__file__)
 data_collector = DataCollector()
+
+
+# Browser handles cannot be shared between concurrent user journeys. All
+# other shared variables retain their existing node-wide semantics.
+_BROWSER_KEYS = frozenset({
+    "selenium_driver", "playwright_page", "common_driver", "zeuz_browser_backends",
+    "zeuz_active_browser_backend", "screen_capture",
+})
+_browser_local = threading.local()
+
+
+def _variables_for(key):
+    if key in _BROWSER_KEYS and browser_processes.parallel():
+        if not hasattr(_browser_local, "values"):
+            _browser_local.values = {}
+        return _browser_local.values
+    return shared_variables
 
 # Parts of a key name (lowercase, letters and digits only) that mark its value
 # as a credential, e.g. "password", "API_KEY", "clientSecret", "auth-token".
@@ -112,7 +131,7 @@ def Set_Shared_Variables(
                     return "zeuz_failed"
 
             # Good to proceed
-            shared_variables[key] = value
+            _variables_for(key)[key] = value
             if key.startswith("zeuz_session_"):
                 CommonUtil.global_var[key] = shared_variables["run_id"]
             if key in CommonUtil.zeuz_disable_var_print.keys():
@@ -313,8 +332,8 @@ def Get_Shared_Variables(key, log=True):
             return "zeuz_failed"
         if key in attachment_variables:
             return attachment_variables[key]
-        elif key in shared_variables:
-            return shared_variables[key]
+        elif key in _variables_for(key):
+            return _variables_for(key)[key]
         if log:
             CommonUtil.ExecLog(sModuleInfo, "No Such variable named '%s' found in shared variables" % key, 3)
         return "zeuz_failed"
@@ -361,7 +380,7 @@ def Remove_From_Shared_Variables(key, attachment_var=False):
         elif attachment_var:
             return attachment_variables.pop(key, "zeuz_failed")
         else:  # Valid input
-            return shared_variables.pop(key, "zeuz_failed")
+            return _variables_for(key).pop(key, "zeuz_failed")
     except:
         CommonUtil.Exception_Handler(sys.exc_info())
 
@@ -375,7 +394,7 @@ def Test_Shared_Variables(key):
         if key == "" or key == None:  # if input is invalid
             return "zeuz_failed"
         else:  # Valid input
-            if key in shared_variables:  # Test if key/variable exists
+            if key in _variables_for(key):  # Test if key/variable exists
                 CommonUtil.ExecLog(sModuleInfo, "Variable %s exists" % key, 0)
                 return True
             else:
@@ -688,7 +707,7 @@ def parse_variable(name):
         else:
             from .secrets import secret
             
-            eval_context = dict(shared_variables)
+            eval_context = dict(Shared_Variable_Export())
             eval_context['secret'] = secret
             
             val = eval(name, eval_context)
@@ -1428,8 +1447,37 @@ def Clean_Up_Shared_Variables(run_id):
         return CommonUtil.Exception_Handler(sys.exc_info())
 
 
+@contextmanager
+def python_variables():
+    """Provide exec with the calling journey's handles and persist its writes."""
+    values = Shared_Variable_Export()
+    if values is shared_variables:
+        yield values
+        return
+
+    # Python requires a dict for globals. Only merge assignments made here,
+    # so unchanged keys cannot overwrite another concurrent action's updates.
+    before = values.copy()
+    try:
+        yield values
+    finally:
+        for key in before.keys() - values.keys():
+            target = _variables_for(key)
+            if target.get(key) is before[key]:
+                target.pop(key, None)
+        for key, value in values.items():
+            if key not in before or value is not before[key]:
+                _variables_for(key)[key] = value
+
+
 def Shared_Variable_Export():
     """ Exports all shared variables if for some reason modules can't use the functions herein """
+    if browser_processes.parallel():
+        values = shared_variables.copy()
+        for key in _BROWSER_KEYS:
+            values.pop(key, None)
+        values.update(_variables_for("selenium_driver"))
+        return values
     return shared_variables
 
 

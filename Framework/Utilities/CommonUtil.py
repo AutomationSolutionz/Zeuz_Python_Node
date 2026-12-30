@@ -28,7 +28,6 @@ ws_ss_log = True    # todo: Always keep it True
 from Framework.Utilities import (
     RequestFormatter,
     live_log_service,
-    node_watchdog,
 )
 import concurrent.futures
 from typing import Dict, List
@@ -572,9 +571,6 @@ def AddVariableToLog(
 def ExecLog(
     sModuleInfo, sDetails, iLogLevel=1, _local_run="", sStatus="", force_write=False, variable=None, print_Execlog=True
 ):
-    # Every log call shows the run is still moving, whether or not it is printed.
-    node_watchdog.progress(sModuleInfo)
-
     # Do not log anything if load testing is going on and we're not forced to write logs
     if show_log == False and iLogLevel != 3:
         return
@@ -850,6 +846,16 @@ def _resolve_auto_screen_capture(shared_variables):
     return "none"
 
 
+_journey_screen = threading.local()
+
+
+def current_screenshot():
+    from Framework.Utilities import browser_processes
+    if browser_processes.parallel():
+        return getattr(_journey_screen, "capture", ("none", None))
+    return screen_capture_type, screen_capture_driver
+
+
 def set_screenshot_vars(shared_variables):
     """ Save screen capture type and selenium/appium driver objects as global variables, so TakeScreenShot() can access them """
     # We can't import Shared Variables due to cyclic imports causing local runs to break, so this is the work around
@@ -857,13 +863,15 @@ def set_screenshot_vars(shared_variables):
     sModuleInfo = inspect.currentframe().f_code.co_name + " : " + MODULE_NAME
 
     global screen_capture_driver, screen_capture_type
+    from Framework.Utilities import browser_processes
+    method, driver = current_screenshot()
 
     try:
         if "screen_capture" in shared_variables:  # Type of screenshot (desktop/mobile)
-            screen_capture_type = shared_variables["screen_capture"]
-        if screen_capture_type == AUTO_SCREEN_CAPTURE:
-            screen_capture_type = _resolve_auto_screen_capture(shared_variables)
-        if screen_capture_type == "mobile":  # Appium driver object
+            method = shared_variables["screen_capture"]
+        if method == AUTO_SCREEN_CAPTURE:
+            method = _resolve_auto_screen_capture(shared_variables)
+        if method == "mobile":  # Appium driver object
             if "device_id" in shared_variables:
                 device_id = shared_variables[
                     "device_id"
@@ -871,17 +879,21 @@ def set_screenshot_vars(shared_variables):
                 appium_details = shared_variables[
                     "appium_details"
                 ]  # All device details
-                screen_capture_driver = appium_details[device_id][
+                driver = appium_details[device_id][
                     "driver"
                 ]  # Driver for selected device
-        if screen_capture_type == "web":  # Selenium driver object
+        if method == "web":  # Selenium driver object
             if (
                 shared_variables.get("zeuz_active_browser_backend") == "playwright"
                 and "playwright_page" in shared_variables
             ):
-                screen_capture_driver = shared_variables["playwright_page"]
+                driver = shared_variables["playwright_page"]
             elif "selenium_driver" in shared_variables:
-                screen_capture_driver = shared_variables["selenium_driver"]
+                driver = shared_variables["selenium_driver"]
+        if browser_processes.parallel():
+            _journey_screen.capture = (method, driver)
+        else:
+            screen_capture_type, screen_capture_driver = method, driver
     except:
         ExecLog(sModuleInfo, "Error setting screenshot variables", 3)
 
@@ -914,8 +926,7 @@ def TakeScreenShot(function_name, local_run=False, pre_action=False):
         except:
             pass
 
-        Method = screen_capture_type
-        Driver = screen_capture_driver
+        Method, Driver = current_screenshot()
 
         # The driver for web/mobile may not exist around a launch action. Before the
         # action this is expected; after a failed launch, the action already logged the
